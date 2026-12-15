@@ -141,7 +141,7 @@ class MainActivity : AppCompatActivity() {
             setupWebView(wv)
             wv.loadUrl(getSavedUrl())
         } catch (e: Exception) {
-            showErrorOnScreen("브라우저 초기화 오류:\n${e.javaClass.simpleName}: ${e.message}")
+            showErrorOnScreen("브라우저 초기화 오류:\n${e.javaClass.simpleName}:${e.message}")
         }
     }
 
@@ -289,7 +289,6 @@ class MainActivity : AppCompatActivity() {
         val wv = webView ?: return
         val escapedQuery = JSONObject.quote(query)
 
-        // 초성만 입력된 경우 현재 화면 목록 내에서 초성 일치 항목 우선 탐색
         if (isChosungOnly(query)) {
             val chosungJs = """
                 (function() {
@@ -454,11 +453,18 @@ class MainActivity : AppCompatActivity() {
 
         wv.addJavascriptInterface(WebAppBridge(), "AndroidBridge")
 
+        // 악성 APK 등 모든 파일 다운로드 원천 차단
+        wv.setDownloadListener { _, _, _, _, _ ->
+            Toast.makeText(this@MainActivity, "보안을 위해 파일 다운로드가 차단되었습니다.", Toast.LENGTH_SHORT).show()
+        }
+
         wv.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             mediaPlaybackRequiresUserGesture = false
             allowFileAccess = false
+            allowContentAccess = false
+            setGeolocationEnabled(false)
             setSupportMultipleWindows(false)
             javaScriptCanOpenWindowsAutomatically = false
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
@@ -707,120 +713,4 @@ class MainActivity : AppCompatActivity() {
                         if (link.dataset.tvzoaHidden === '1') continue;
                         try {
                             var rawHref = link.getAttribute('href') || '';
-                            var onclickAttr = link.getAttribute('onclick') || '';
-                            if (onclickAttr.indexOf('window.open') !== -1 ||
-                                rawHref.indexOf('banner') !== -1 ||
-                                rawHref.indexOf('/ad') !== -1 ||
-                                rawHref.indexOf('go.php') !== -1 ||
-                                rawHref.indexOf('link.php') !== -1) {
-                                hideElementAndEmptyParent(link);
-                                continue;
-                            }
-                            var u = new URL(link.href, location.origin);
-                            if (u.hostname && u.hostname !== currentHost && !u.hostname.endsWith('.' + currentHost)) {
-                                hideElementAndEmptyParent(link);
-                            }
-                        } catch (e) {}
-                    }
-
-                    var imgs = document.querySelectorAll('img');
-                    for (var n = 0; n < imgs.length; n++) {
-                        var img = imgs[n];
-                        if (img.dataset.tvzoaHidden === '1') continue;
-                        var nw = img.naturalWidth || 0;
-                        var nh = img.naturalHeight || 0;
-                        var w = img.width || 0;
-                        var h = img.height || 0;
-                        var alt = (img.getAttribute('alt') || '') + ' ' + (img.getAttribute('src') || '');
-
-                        var isWide = (nw >= 300 && nh > 0 && (nw / nh) >= 2.0) || (w >= 200 && h > 0 && (w / h) >= 2.0);
-                        var isAdWord = /토토|먹튀|릴게임|카지노|텔레그램|광고문의|주소좋아|urlmoum|jusozoa|banner/i.test(alt);
-
-                        if (isWide || isAdWord) {
-                            var wrapA = img.closest('a');
-                            hideElementAndEmptyParent(wrapA || img);
-                        }
-                    }
-                }
-
-                function skipPreRollAdsInDoc(doc) {
-                    if (!doc) return;
-                    try {
-                        var btns = doc.querySelectorAll('button, a, div, span');
-                        for (var i = 0; i < btns.length; i++) {
-                            var b = btns[i];
-                            var t = (b.innerText || '').replace(/\s+/g, '');
-                            if (t === '광고건너뛰기' || t === '건너뛰기' || t === 'SkipAd' || t === 'SkipAds' || t === 'SKIP') {
-                                if (typeof b.click === 'function') b.click();
-                            }
-                        }
-
-                        var videos = doc.querySelectorAll('video');
-                        for (var vIdx = 0; vIdx < videos.length; vIdx++) {
-                            var v = videos[vIdx];
-                            var src = (v.currentSrc || v.src || '').toLowerCase();
-                            var cls = ((v.className || '') + ' ' + (v.id || '')).toLowerCase();
-                            var isStream = src.indexOf('blob:') === 0 || src.indexOf('.m3u8') !== -1;
-                            var isShortAd = !isStream && v.duration > 0 && v.duration <= 45;
-                            var isMarkedAd = cls.indexOf('ad') !== -1 || cls.indexOf('preroll') !== -1 || cls.indexOf('vast') !== -1;
-
-                            if (isShortAd || isMarkedAd) {
-                                v.muted = true;
-                                v.playbackRate = 16.0;
-                                if (isFinite(v.duration) && v.duration > 0.2 && v.currentTime < v.duration - 0.15) {
-                                    v.currentTime = v.duration - 0.1;
-                                }
-                            }
-                        }
-                    } catch (e) {}
-                }
-
-                function runAdSkipperAllFrames() {
-                    skipPreRollAdsInDoc(document);
-                    var frames = document.querySelectorAll('iframe');
-                    for (var i = 0; i < frames.length; i++) {
-                        try {
-                            var fDoc = frames[i].contentDocument || (frames[i].contentWindow && frames[i].contentWindow.document);
-                            if (fDoc) skipPreRollAdsInDoc(fDoc);
-                        } catch (e) {}
-                    }
-                }
-
-                cleanPageFast();
-                runAdSkipperAllFrames();
-
-                if (!window.__tvzoaHooksInstalled && document.documentElement) {
-                    window.__tvzoaHooksInstalled = true;
-                    var rafPending = false;
-                    var observer = new MutationObserver(function() {
-                        if (rafPending) return;
-                        rafPending = true;
-                        requestAnimationFrame(function() {
-                            rafPending = false;
-                            cleanPageFast();
-                        });
-                    });
-                    observer.observe(document.documentElement, { childList: true, subtree: true });
-
-                    setInterval(runAdSkipperAllFrames, 350);
-                }
-            })();
-        """.trimIndent()
-
-        view?.evaluateJavascript(js, null)
-    }
-
-    private fun setupBackNavigation() {
-        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() {
-                if (customView != null) {
-                    exitFullscreen()
-                } else if (webView?.canGoBack() == true) {
-                    webView?.goBack()
-                } else {
-                    finish()
-                }
-            }
-        })
-    }
-}
+                            var onclickAttr = link.getAttribute('onclick') ||
