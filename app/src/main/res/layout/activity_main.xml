@@ -10,13 +10,14 @@
         android:layout_height="match_parent"
         android:orientation="vertical">
 
-        <!-- 맨 위 상단: 5개 카테고리 메뉴 -->
+        <!-- 맨 위 상단: 5개 카테고리 메뉴 (리모컨 방향키 이동 경로 지정) -->
         <LinearLayout
             android:id="@+id/topMenuBar"
             android:layout_width="match_parent"
-            android:layout_height="44dp"
+            android:layout_height="46dp"
             android:background="#1A1A1A"
-            android:orientation="horizontal">
+            android:orientation="horizontal"
+            android:padding="2dp">
 
             <Button
                 android:id="@+id/btnMenuMovie"
@@ -24,9 +25,12 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
+                android:focusable="true"
                 android:maxLines="1"
                 android:minWidth="0dp"
                 android:minHeight="0dp"
+                android:nextFocusDown="@id/etSearch"
+                android:nextFocusRight="@id/btnMenuDrama"
                 android:paddingLeft="2dp"
                 android:paddingRight="2dp"
                 android:text="영화"
@@ -39,9 +43,13 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
+                android:focusable="true"
                 android:maxLines="1"
                 android:minWidth="0dp"
                 android:minHeight="0dp"
+                android:nextFocusDown="@id/etSearch"
+                android:nextFocusLeft="@id/btnMenuMovie"
+                android:nextFocusRight="@id/btnMenuEnt"
                 android:paddingLeft="2dp"
                 android:paddingRight="2dp"
                 android:text="드라마"
@@ -54,9 +62,13 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
+                android:focusable="true"
                 android:maxLines="1"
                 android:minWidth="0dp"
                 android:minHeight="0dp"
+                android:nextFocusDown="@id/etSearch"
+                android:nextFocusLeft="@id/btnMenuDrama"
+                android:nextFocusRight="@id/btnMenuDoc"
                 android:paddingLeft="2dp"
                 android:paddingRight="2dp"
                 android:text="예능"
@@ -69,9 +81,13 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1"
+                android:focusable="true"
                 android:maxLines="1"
                 android:minWidth="0dp"
                 android:minHeight="0dp"
+                android:nextFocusDown="@id/etSearch"
+                android:nextFocusLeft="@id/btnMenuEnt"
+                android:nextFocusRight="@id/btnMenuAll"
                 android:paddingLeft="2dp"
                 android:paddingRight="2dp"
                 android:text="시사교양"
@@ -84,9 +100,12 @@
                 android:layout_width="0dp"
                 android:layout_height="match_parent"
                 android:layout_weight="1.15"
+                android:focusable="true"
                 android:maxLines="1"
                 android:minWidth="0dp"
                 android:minHeight="0dp"
+                android:nextFocusDown="@id/etSearch"
+                android:nextFocusLeft="@id/btnMenuDoc"
                 android:paddingLeft="2dp"
                 android:paddingRight="2dp"
                 android:text="전체콘텐츠"
@@ -99,7 +118,7 @@
         <LinearLayout
             android:id="@+id/topSearchBar"
             android:layout_width="match_parent"
-            android:layout_height="46dp"
+            android:layout_height="48dp"
             android:background="#202020"
             android:gravity="center_vertical"
             android:orientation="horizontal"
@@ -114,10 +133,15 @@
                 android:layout_height="match_parent"
                 android:layout_weight="1"
                 android:background="#2E2E2E"
+                android:focusable="true"
+                android:focusableInTouchMode="true"
                 android:hint="제목/배우 검색"
                 android:imeOptions="actionSearch"
                 android:inputType="text"
                 android:maxLines="1"
+                android:nextFocusDown="@id/webViewContainer"
+                android:nextFocusRight="@id/btnClearSearch"
+                android:nextFocusUp="@id/btnMenuMovie"
                 android:paddingLeft="12dp"
                 android:paddingRight="12dp"
                 android:singleLine="true"
@@ -128,10 +152,16 @@
             <Button
                 android:id="@+id/btnClearSearch"
                 style="?android:attr/borderlessButtonStyle"
-                android:layout_width="34dp"
+                android:layout_width="36dp"
                 android:layout_height="match_parent"
+                android:layout_marginLeft="4dp"
+                android:focusable="true"
                 android:minWidth="0dp"
                 android:minHeight="0dp"
+                android:nextFocusDown="@id/webViewContainer"
+                android:nextFocusLeft="@id/etSearch"
+                android:nextFocusRight="@id/btnSearch"
+                android:nextFocusUp="@id/btnMenuDoc"
                 android:padding="0dp"
                 android:text="✕"
                 android:textColor="#BDBDBD"
@@ -139,11 +169,16 @@
 
             <Button
                 android:id="@+id/btnSearch"
-                android:layout_width="64dp"
+                android:layout_width="68dp"
                 android:layout_height="match_parent"
+                android:layout_marginLeft="4dp"
                 android:background="#2E7D32"
+                android:focusable="true"
                 android:minWidth="0dp"
                 android:minHeight="0dp"
+                android:nextFocusDown="@id/webViewContainer"
+                android:nextFocusLeft="@id/btnClearSearch"
+                android:nextFocusUp="@id/btnMenuAll"
                 android:padding="0dp"
                 android:text="검색"
                 android:textColor="#FFFFFF"
@@ -156,12 +191,13 @@
             android:layout_height="1dp"
             android:background="#333333" />
 
-        <!-- 콘텐츠 영역 (하단 바 없이 전체 화면 사용) -->
+        <!-- 콘텐츠 영역 -->
         <FrameLayout
             android:id="@+id/webViewContainer"
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_weight="1" />
+            android:layout_weight="1"
+            android:nextFocusUp="@id/etSearch" />
     </LinearLayout>
 
     <!-- 영상 전체화면 컨테이너 -->
@@ -172,3 +208,4 @@
         android:background="#000000"
         android:visibility="gone" />
 </FrameLayout>
+<!-- END OF FILE -->
