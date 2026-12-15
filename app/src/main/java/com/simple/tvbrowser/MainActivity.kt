@@ -70,6 +70,7 @@ class MainActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isExpandedFullscreen = false
+    private var resourceInjectCount = 0
 
     private val blockedAdHosts = listOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
@@ -423,7 +424,6 @@ class MainActivity : AppCompatActivity() {
                     val cx = obj.optDouble("cx", -1.0).toFloat()
                     val cy = obj.optDouble("cy", -1.0).toFloat()
                     if (!hasVideoTag) {
-                        // 교차 도메인 iframe 플레이어는 중앙 좌표에 실제 터치 이벤트를 전달해 재생/일시정지 토글
                         simulateCenterTapOnWebView(cx, cy)
                     }
                 } catch (_: Exception) {
@@ -555,7 +555,10 @@ class MainActivity : AppCompatActivity() {
                 when {
                     customView != null -> exitNativeCustomView()
                     isExpandedFullscreen -> exitExpandedFullscreen()
-                    webView?.canGoBack() == true -> webView?.goBack()
+                    webView?.canGoBack() == true -> {
+                        injectCleanerAndAdSkipper(webView)
+                        webView?.goBack()
+                    }
                     else -> finish()
                 }
             }
@@ -566,7 +569,6 @@ class MainActivity : AppCompatActivity() {
         val keyCode = event.keyCode
         val action = event.action
 
-        // 1. 전체화면 상태에서 뒤로 가기(Back) 버튼은 무조건 일반 화면으로 복귀
         if (keyCode == KeyEvent.KEYCODE_BACK && (customView != null || isExpandedFullscreen)) {
             if (action == KeyEvent.ACTION_UP) {
                 if (customView != null) {
@@ -578,7 +580,6 @@ class MainActivity : AppCompatActivity() {
             return true
         }
 
-        // 2. 리모컨 전용 미디어 버튼 (재생 / 일시정지 / 되감기 / 빨리감기)
         if (action == KeyEvent.ACTION_DOWN) {
             when (keyCode) {
                 KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
@@ -598,7 +599,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 3. 전체화면 재생 중 리모컨 확인(OK) 버튼 = 재생/일시정지, 좌/우 = 10초 이동
         if (customView != null || isExpandedFullscreen) {
             if (action == KeyEvent.ACTION_DOWN) {
                 when (keyCode) {
@@ -625,7 +625,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 4. 검색창/제어 바에서 아래 방향키 누르면 웹뷰 포스터 영역으로 포커스 이동
         if (action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
             val focused = currentFocus
             if (playerControlBar.visibility == View.VISIBLE &&
@@ -847,8 +846,14 @@ class MainActivity : AppCompatActivity() {
         val path = uri.path?.lowercase() ?: ""
         val full = uri.toString().lowercase()
 
+        // 본편 영상 스트리밍과 작품 썸네일 포스터는 절대 차단하지 않음
         if (path.endsWith(".m3u8") || path.endsWith(".ts") || path.endsWith(".key") || path.endsWith(".vtt")) {
             return false
+        }
+
+        // 애니메이션 GIF 배너는 네트워크 단계에서 즉시 차단
+        if (path.endsWith(".gif")) {
+            return true
         }
 
         for (blocked in blockedAdHosts) {
@@ -862,8 +867,11 @@ class MainActivity : AppCompatActivity() {
             path.contains("/ad/") ||
             path.contains("/ads/") ||
             path.contains("/banner") ||
+            path.contains("/popup") ||
             full.contains("vast.xml") ||
-            full.contains("popunder")
+            full.contains("popunder") ||
+            full.contains("jusozoa") ||
+            full.contains("urlmoum")
         ) {
             return true
         }
@@ -937,6 +945,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                resourceInjectCount = 0
                 if (isExpandedFullscreen) {
                     exitExpandedFullscreen()
                 }
@@ -945,6 +954,15 @@ class MainActivity : AppCompatActivity() {
                 topProgressBar.progress = 20
                 topProgressBar.visibility = View.VISIBLE
                 injectCleanerAndAdSkipper(view)
+            }
+
+            // HTML 파싱 중 첫 서브 리소스 로드 순간 즉시 CSS를 주입해 첫 프레임 광고 노출 차단
+            override fun onLoadResource(view: WebView?, url: String?) {
+                super.onLoadResource(view, url)
+                if (resourceInjectCount < 5) {
+                    resourceInjectCount++
+                    injectCleanerAndAdSkipper(view)
+                }
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
@@ -1026,6 +1044,13 @@ class MainActivity : AppCompatActivity() {
                             position: relative !important;
                             z-index: 9999 !important;
                         }
+                        /* 순수 CSS 단계에서 비콘텐츠(play.php/detail.php 외) 배너 이미지·공지·상하단 바를 첫 프레임부터 차단 */
+                        a:not([href*="play.php"]):not([href*="detail.php"]) img,
+                        div:has(> a:not([href*="play.php"]):not([href*="detail.php"]) > img),
+                        p:has(> a:not([href*="play.php"]):not([href*="detail.php"]) > img),
+                        div:has(> a[href*="urlmoum"]),
+                        div:has(> a[href*="jusozoa"]),
+                        div:has(> form input[placeholder*="검색"]),
                         header, .header, #header,
                         nav, .nav, .navbar,
                         footer, .footer, #footer,
@@ -1034,6 +1059,8 @@ class MainActivity : AppCompatActivity() {
                         a[target="_blank"],
                         a[href*="urlmoum"],
                         a[href*="jusozoa"],
+                        a[href*="go.php"],
+                        a[href*="link.php"],
                         [class*="banner"],
                         [id*="banner"],
                         [class*="ad-"],
@@ -1047,11 +1074,14 @@ class MainActivity : AppCompatActivity() {
                         [id*="vast"],
                         .popup,
                         .modal-backdrop,
+                        img[src$=".gif"],
+                        img[src*=".gif?"],
                         img[src*="banner"],
                         img[src*="/ad/"],
                         img[src*="/ads/"] {
                             display: none !important;
                             height: 0 !important;
+                            min-height: 0 !important;
                             margin: 0 !important;
                             padding: 0 !important;
                             overflow: hidden !important;
@@ -1179,7 +1209,6 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    // 재생 페이지(플레이어 iframe 또는 video 존재) 감지 후 상단 제어 바 표시
                     var hasPlayer = location.href.indexOf('play.php') !== -1 || document.querySelector('video') !== null;
                     if (!hasPlayer) {
                         var frames = document.querySelectorAll('iframe');
@@ -1209,7 +1238,6 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
 
-                        // 다중 화질 메뉴가 제공되는 플레이어일 경우 최고 화질(1080p > 720p) 우선 선택 시도
                         if (!doc.__tvzoaQualityChecked) {
                             var qItems = doc.querySelectorAll('[data-quality], .vjs-menu-item, .jw-settings-content-item, .plyr__menu__container button');
                             var bestItem = null;
@@ -1267,6 +1295,11 @@ class MainActivity : AppCompatActivity() {
 
                 if (!window.__tvzoaHooksInstalled && document.documentElement) {
                     window.__tvzoaHooksInstalled = true;
+
+                    // 뒤로 가기(bfcache)로 페이지가 복원될 때 즉시 재정리
+                    window.addEventListener('pageshow', function() {
+                        cleanPageFast();
+                    });
 
                     document.addEventListener('focusin', function(e) {
                         var el = e.target;
