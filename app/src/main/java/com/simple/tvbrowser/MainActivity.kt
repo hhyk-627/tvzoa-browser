@@ -1,15 +1,20 @@
 package com.simple.tvbrowser
 
 import android.annotation.SuppressLint
+import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -85,6 +90,7 @@ class MainActivity : AppCompatActivity() {
         btnClearSearch = findViewById(R.id.btnClearSearch)
         btnSearch = findViewById(R.id.btnSearch)
 
+        applyRemoteFocusStyles()
         setupTopMenus()
         setupTopSearch()
         setupBackNavigation()
@@ -92,6 +98,8 @@ class MainActivity : AppCompatActivity() {
         try {
             val wv = WebView(this)
             wv.setBackgroundColor(Color.parseColor("#121212"))
+            wv.isFocusable = true
+            wv.isFocusableInTouchMode = true
             webView = wv
             webViewContainer.addView(
                 wv,
@@ -119,9 +127,54 @@ class MainActivity : AppCompatActivity() {
 
             setupWebView(wv)
             wv.loadUrl(getSavedUrl())
+
+            // TV 기기에서 실행 시 첫 포커스를 상단 '전체콘텐츠'에 명확히 배치
+            if (isTvDevice()) {
+                btnMenuAll.requestFocus()
+            }
         } catch (e: Exception) {
             showErrorOnScreen("브라우저 초기화 오류:\n${e.javaClass.simpleName}: ${e.message}")
         }
+    }
+
+    private fun isTvDevice(): Boolean {
+        val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
+        return uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+    }
+
+    private fun createFocusDrawable(normalBgColor: Int, focusedBgColor: Int, radiusDp: Float = 6f): StateListDrawable {
+        val density = resources.displayMetrics.density
+        val radiusPx = radiusDp * density
+        val strokePx = (2.5f * density).toInt()
+
+        val focusedDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setColor(focusedBgColor)
+            setStroke(strokePx, Color.parseColor("#FFD54F"))
+        }
+
+        val normalDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusPx
+            setColor(normalBgColor)
+        }
+
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_focused), focusedDrawable)
+            addState(intArrayOf(android.R.attr.state_pressed), focusedDrawable)
+            addState(intArrayOf(), normalDrawable)
+        }
+    }
+
+    private fun applyRemoteFocusStyles() {
+        val menuButtons = listOf(btnMenuMovie, btnMenuDrama, btnMenuEnt, btnMenuDoc, btnMenuAll)
+        for (btn in menuButtons) {
+            btn.background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#333333"), 6f)
+        }
+        etSearch.background = createFocusDrawable(Color.parseColor("#2E2E2E"), Color.parseColor("#3C3C3C"), 6f)
+        btnClearSearch.background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#383838"), 6f)
+        btnSearch.background = createFocusDrawable(Color.parseColor("#2E7D32"), Color.parseColor("#388E3C"), 6f)
     }
 
     private fun showErrorOnScreen(message: String) {
@@ -243,6 +296,18 @@ class MainActivity : AppCompatActivity() {
                 false
             }
         }
+        // TV 리모컨에서 검색창 지나갈 때 키보드가 강제로 뜨지 않고, 확인(OK) 버튼을 누를 때만 입력창 활성화
+        etSearch.setOnKeyListener { _, keyCode, event ->
+            if (event.action == KeyEvent.ACTION_DOWN &&
+                (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
+            ) {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.showSoftInput(etSearch, InputMethodManager.SHOW_IMPLICIT)
+                true
+            } else {
+                false
+            }
+        }
     }
 
     private fun setupBackNavigation() {
@@ -257,6 +322,168 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         })
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val keyCode = event.keyCode
+        val action = event.action
+
+        // 1. 리모컨 전용 미디어 버튼 (재생 / 일시정지 / 되감기 / 빨리감기)
+        if (action == KeyEvent.ACTION_DOWN) {
+            when (keyCode) {
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                    controlVideoPlayback("TOGGLE")
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                    controlVideoPlayback("PLAY")
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                    controlVideoPlayback("PAUSE")
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                    controlVideoPlayback("SEEK_BACK")
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                    controlVideoPlayback("SEEK_FORWARD")
+                    return true
+                }
+            }
+        }
+
+        // 2. 영상 전체화면 재생 중 리모컨 확인(OK) 및 좌/우 방향키 제어
+        if (customView != null) {
+            if (action == KeyEvent.ACTION_DOWN) {
+                when (keyCode) {
+                    KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+                        controlVideoPlayback("TOGGLE")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        controlVideoPlayback("SEEK_BACK")
+                        return true
+                    }
+                    KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        controlVideoPlayback("SEEK_FORWARD")
+                        return true
+                    }
+                }
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER ||
+                keyCode == KeyEvent.KEYCODE_ENTER ||
+                keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+                keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+            ) {
+                return true
+            }
+        }
+
+        // 3. 검색창/상단 메뉴에서 아래 방향키 누르면 웹뷰 포스터 영역으로 자연스럽게 포커스 이동
+        if (action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+            val focused = currentFocus
+            if (focused == etSearch || focused == btnClearSearch || focused == btnSearch) {
+                webView?.requestFocus()
+                focusFirstVisibleItemInWebView()
+                return true
+            }
+        }
+
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun focusFirstVisibleItemInWebView() {
+        val js = """
+            (function() {
+                var active = document.activeElement;
+                if (active && active !== document.body && active !== document.documentElement) {
+                    active.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    return;
+                }
+                var links = Array.from(document.querySelectorAll('a[href], button, video'));
+                var target = links.find(function(el) {
+                    if (el.dataset && el.dataset.tvzoaHidden === '1') return false;
+                    var r = el.getBoundingClientRect();
+                    return r.width > 20 && r.height > 20 && r.top >= 0 && r.top < window.innerHeight;
+                });
+                if (target) {
+                    target.focus();
+                    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                }
+            })();
+        """.trimIndent()
+        webView?.evaluateJavascript(js, null)
+    }
+
+    private fun controlVideoPlayback(command: String) {
+        val js = """
+            (function() {
+                var cmd = '$command';
+                function applyToDoc(doc) {
+                    if (!doc) return null;
+                    var videos = doc.querySelectorAll('video');
+                    for (var i = 0; i < videos.length; i++) {
+                        var v = videos[i];
+                        if (cmd === 'TOGGLE') {
+                            if (v.paused) {
+                                v.play();
+                                return 'PLAYING';
+                            } else {
+                                v.pause();
+                                return 'PAUSED';
+                            }
+                        } else if (cmd === 'PLAY') {
+                            v.play();
+                            return 'PLAYING';
+                        } else if (cmd === 'PAUSE') {
+                            v.pause();
+                            return 'PAUSED';
+                        } else if (cmd === 'SEEK_BACK') {
+                            v.currentTime = Math.max(0, v.currentTime - 10);
+                            return 'BACK_10';
+                        } else if (cmd === 'SEEK_FORWARD') {
+                            var maxT = isFinite(v.duration) ? v.duration : (v.currentTime + 10);
+                            v.currentTime = Math.min(maxT, v.currentTime + 10);
+                            return 'FWD_10';
+                        }
+                    }
+                    // video 태그 직접 접근이 막힌 플레이어 버튼 대체 클릭
+                    if (cmd === 'TOGGLE' || cmd === 'PLAY' || cmd === 'PAUSE') {
+                        var playBtn = doc.querySelector('.vjs-play-control, .jw-icon-playback, .plyr__control[data-plyr="play"], button[aria-label*="Play"], button[aria-label*="Pause"], button[title*="재생"], button[title*="일시정지"]');
+                        if (playBtn && typeof playBtn.click === 'function') {
+                            playBtn.click();
+                            return 'BTN_CLICKED';
+                        }
+                    }
+                    return null;
+                }
+
+                var res = applyToDoc(document);
+                if (res) return res;
+
+                var frames = document.querySelectorAll('iframe');
+                for (var j = 0; j < frames.length; j++) {
+                    try {
+                        var fDoc = frames[j].contentDocument || (frames[j].contentWindow && frames[j].contentWindow.document);
+                        var fRes = applyToDoc(fDoc);
+                        if (fRes) return fRes;
+                    } catch (e) {}
+                }
+                return 'NONE';
+            })();
+        """.trimIndent()
+
+        webView?.evaluateJavascript(js) { raw ->
+            val result = raw?.replace("\"", "") ?: ""
+            when (result) {
+                "PLAYING" -> Toast.makeText(this, "▶ 재생", Toast.LENGTH_SHORT).show()
+                "PAUSED" -> Toast.makeText(this, "⏸ 일시정지", Toast.LENGTH_SHORT).show()
+                "BACK_10" -> Toast.makeText(this, "⏪ 10초 뒤로", Toast.LENGTH_SHORT).show()
+                "FWD_10" -> Toast.makeText(this, "⏩ 10초 앞으로", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private fun isChosungOnly(text: String): Boolean {
@@ -401,6 +628,13 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun onSearchFormExtracted(jsonStr: String) {
             saveSearchFormInfo(jsonStr)
+        }
+
+        @JavascriptInterface
+        fun onWebViewTopReached() {
+            runOnUiThread {
+                etSearch.requestFocus()
+            }
         }
     }
 
@@ -587,6 +821,15 @@ class MainActivity : AppCompatActivity() {
                             transition: none !important;
                             animation-duration: 0.001s !important;
                         }
+                        /* TV 리모컨 방향키 이동 시 현재 선택된 포스터·버튼 강조 */
+                        a:focus, button:focus, input:focus, [tabindex]:focus, video:focus {
+                            outline: 3px solid #FFD54F !important;
+                            outline-offset: 2px !important;
+                            box-shadow: 0 0 14px rgba(255, 213, 79, 0.9) !important;
+                            border-radius: 6px !important;
+                            position: relative !important;
+                            z-index: 9999 !important;
+                        }
                         header, .header, #header,
                         nav, .nav, .navbar,
                         footer, .footer, #footer,
@@ -713,6 +956,11 @@ class MainActivity : AppCompatActivity() {
                             var u = new URL(link.href, location.origin);
                             if (u.hostname && u.hostname !== currentHost && !u.hostname.endsWith('.' + currentHost)) {
                                 hideElementAndEmptyParent(link);
+                            } else {
+                                // 정상 내부 링크는 리모컨 방향키로 선택 가능하도록 보장
+                                if (!link.hasAttribute('tabindex')) {
+                                    link.setAttribute('tabindex', '0');
+                                }
                             }
                         } catch (e) {}
                     }
@@ -785,6 +1033,28 @@ class MainActivity : AppCompatActivity() {
 
                 if (!window.__tvzoaHooksInstalled && document.documentElement) {
                     window.__tvzoaHooksInstalled = true;
+
+                    // 리모컨 방향키로 포스터 이동 시 화면 중앙으로 자동 스크롤
+                    document.addEventListener('focusin', function(e) {
+                        var el = e.target;
+                        if (el && typeof el.scrollIntoView === 'function') {
+                            el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+                        }
+                    }, true);
+
+                    // 페이지 최상단 포스터에서 위쪽 방향키 누르면 상단 검색창으로 포커스 복귀
+                    document.addEventListener('keydown', function(e) {
+                        if (e.keyCode === 38 && window.scrollY <= 30) {
+                            var active = document.activeElement;
+                            if (active) {
+                                var rect = active.getBoundingClientRect();
+                                if (rect.top < 240 && window.AndroidBridge && window.AndroidBridge.onWebViewTopReached) {
+                                    window.AndroidBridge.onWebViewTopReached();
+                                }
+                            }
+                        }
+                    }, true);
+
                     var rafPending = false;
                     var observer = new MutationObserver(function() {
                         if (rafPending) return;
