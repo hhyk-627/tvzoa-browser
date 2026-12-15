@@ -9,8 +9,6 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -58,9 +56,6 @@ class MainActivity : AppCompatActivity() {
     private val defaultUrl = "https://tvzoa04.live/"
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
-
-    private val uiHandler = Handler(Looper.getMainLooper())
-    private var revealRunnable: Runnable? = null
 
     private val blockedAdHosts = listOf(
         "doubleclick.net",
@@ -118,7 +113,6 @@ class MainActivity : AppCompatActivity() {
         try {
             val wv = WebView(this)
             wv.setBackgroundColor(Color.parseColor("#121212"))
-            wv.alpha = 0f
             webView = wv
             webViewContainer.addView(
                 wv,
@@ -151,30 +145,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun hideWebViewBriefly(wv: WebView?) {
-        if (wv == null) return
-        revealRunnable?.let { uiHandler.removeCallbacks(it) }
-        wv.alpha = 0f
-        // 최대 600ms까지만 대기해 화면 전환 지연을 원천 차단
-        val fallback = Runnable {
-            wv.scrollTo(0, wv.scrollY)
-            wv.alpha = 1f
-        }
-        revealRunnable = fallback
-        uiHandler.postDelayed(fallback, 600L)
-    }
-
-    private fun revealWebViewNow(wv: WebView?, delayMs: Long = 50L) {
-        if (wv == null) return
-        revealRunnable?.let { uiHandler.removeCallbacks(it) }
-        val reveal = Runnable {
-            wv.scrollTo(0, wv.scrollY)
-            wv.alpha = 1f
-        }
-        revealRunnable = reveal
-        uiHandler.postDelayed(reveal, delayMs)
-    }
-
     private fun showErrorOnScreen(message: String) {
         val tv = TextView(this).apply {
             text = message
@@ -202,36 +172,6 @@ class MainActivity : AppCompatActivity() {
             .edit()
             .putString("home_url", formatted)
             .apply()
-    }
-
-    private fun saveExtractedMenuMap(jsonStr: String) {
-        try {
-            val incoming = JSONObject(jsonStr)
-            if (incoming.length() == 0) return
-            val prefs = getSharedPreferences("tv_browser_prefs", Context.MODE_PRIVATE)
-            val existing = JSONObject(prefs.getString("menu_url_map", "{}") ?: "{}")
-            val keys = incoming.keys()
-            while (keys.hasNext()) {
-                val k = keys.next()
-                val v = incoming.optString(k)
-                if (v.startsWith("http")) {
-                    existing.put(k, v)
-                }
-            }
-            prefs.edit().putString("menu_url_map", existing.toString()).apply()
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun getCachedMenuUrl(key: String): String? {
-        return try {
-            val prefs = getSharedPreferences("tv_browser_prefs", Context.MODE_PRIVATE)
-            val map = JSONObject(prefs.getString("menu_url_map", "{}") ?: "{}")
-            val url = map.optString(key, "")
-            if (url.startsWith("http")) url else null
-        } catch (_: Exception) {
-            null
-        }
     }
 
     private fun saveSearchFormInfo(jsonStr: String) {
@@ -270,68 +210,44 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun buildCategoryUrl(catParam: String?): String {
+        val base = Uri.parse(getSavedUrl())
+        val builder = Uri.Builder()
+            .scheme(base.scheme ?: "https")
+            .authority(base.authority ?: "tvzoa04.live")
+            .path("/detail.php")
+        if (!catParam.isNullOrEmpty()) {
+            builder.appendQueryParameter("cat", catParam)
+        }
+        return builder.build().toString()
+    }
+
     private fun setupTopMenus() {
         btnMenuMovie.setOnClickListener {
             highlightMenu(btnMenuMovie)
-            openCategoryMenu("movie", listOf("영화"))
+            webView?.loadUrl(buildCategoryUrl("movie"))
         }
         btnMenuDrama.setOnClickListener {
             highlightMenu(btnMenuDrama)
-            openCategoryMenu("drama", listOf("드라마"))
+            webView?.loadUrl(buildCategoryUrl("drama"))
         }
         btnMenuEnt.setOnClickListener {
             highlightMenu(btnMenuEnt)
-            openCategoryMenu("ent", listOf("예능"))
+            webView?.loadUrl(buildCategoryUrl("variety"))
         }
         btnMenuDoc.setOnClickListener {
             highlightMenu(btnMenuDoc)
-            openCategoryMenu("doc", listOf("시사교양", "시사/교양", "교양"))
+            webView?.loadUrl(buildCategoryUrl("news"))
         }
         btnMenuAll.setOnClickListener {
             highlightMenu(btnMenuAll)
-            openCategoryMenu("all", listOf("전체콘텐츠", "전체 콘텐츠", "전체보기"))
+            webView?.loadUrl(buildCategoryUrl(null))
         }
 
         // 추후 도메인 숫자 변경 시 '전체콘텐츠' 길게 누르면 주소 변경 가능
         btnMenuAll.setOnLongClickListener {
             showUrlDialog()
             true
-        }
-    }
-
-    private fun openCategoryMenu(key: String, keywords: List<String>) {
-        val wv = webView ?: return
-        val cachedUrl = getCachedMenuUrl(key)
-        // 이미 추출된 실제 메뉴 URL이 있으면 왕복 대기 없이 즉시 이동
-        if (cachedUrl != null) {
-            wv.loadUrl(cachedUrl)
-            return
-        }
-
-        val keywordsJson = JSONObject.wrap(keywords)?.toString() ?: "[]"
-        val js = """
-            (function() {
-                var targets = $keywordsJson;
-                var anchors = Array.from(document.querySelectorAll('a[href]'));
-                for (var i = 0; i < targets.length; i++) {
-                    var t = targets[i].replace(/\s+/g, '');
-                    var found = anchors.find(function(a) {
-                        var txt = (a.innerText || a.textContent || '').replace(/\s+/g, '');
-                        return txt === t && a.href && a.href.indexOf('javascript:') !== 0;
-                    });
-                    if (found) {
-                        location.href = found.href;
-                        return 'FOUND';
-                    }
-                }
-                return 'NOT_FOUND';
-            })();
-        """.trimIndent()
-
-        wv.evaluateJavascript(js) { result ->
-            if (result == null || !result.contains("FOUND")) {
-                wv.loadUrl(getSavedUrl())
-            }
         }
     }
 
@@ -354,6 +270,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun isChosungOnly(text: String): Boolean {
+        val compact = text.replace("\\s+".toRegex(), "")
+        if (compact.isEmpty()) return false
+        return compact.all { it in '\u3131'..'\u314E' }
+    }
+
     private fun triggerSiteSearch() {
         val query = etSearch.text.toString().trim()
         if (query.isEmpty()) {
@@ -366,6 +288,54 @@ class MainActivity : AppCompatActivity() {
 
         val wv = webView ?: return
         val escapedQuery = JSONObject.quote(query)
+
+        // 초성만 입력된 경우 현재 화면 목록 내에서 초성 일치 항목 우선 탐색
+        if (isChosungOnly(query)) {
+            val chosungJs = """
+                (function() {
+                    var target = $escapedQuery.replace(/\s+/g, '');
+                    var CHO = ['ㄱ','ㄲ','ㄴ','ㄷ','ㄸ','ㄹ','ㅁ','ㅂ','ㅃ','ㅅ','ㅆ','ㅇ','ㅈ','ㅉ','ㅊ','ㅋ','ㅌ','ㅍ','ㅎ'];
+                    function toChosung(str) {
+                        var out = '';
+                        for (var i = 0; i < str.length; i++) {
+                            var code = str.charCodeAt(i) - 0xAC00;
+                            if (code >= 0 && code <= 11171) {
+                                out += CHO[Math.floor(code / 588)];
+                            } else if (str[i] !== ' ') {
+                                out += str[i];
+                            }
+                        }
+                        return out;
+                    }
+                    var links = Array.from(document.querySelectorAll('a[href]'));
+                    for (var j = 0; j < links.length; j++) {
+                        var a = links[j];
+                        var href = a.href || '';
+                        if (href.indexOf('play.php') === -1 && href.indexOf('view') === -1 && href.indexOf('slug=') === -1) continue;
+                        var title = (a.innerText || a.textContent || '').trim();
+                        if (!title) continue;
+                        if (toChosung(title).indexOf(target) !== -1) {
+                            location.href = href;
+                            return 'MATCHED';
+                        }
+                    }
+                    return 'NO_MATCH';
+                })();
+            """.trimIndent()
+
+            wv.evaluateJavascript(chosungJs) { res ->
+                if (res != null && res.contains("MATCHED")) {
+                    Toast.makeText(this, "현재 목록에서 일치하는 작품으로 이동합니다.", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(
+                        this,
+                        "초성 검색은 사이트 서버에서 지원하지 않습니다. 완성된 글자로 검색해 주세요.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+            return
+        }
 
         val js = """
             (function() {
@@ -441,11 +411,6 @@ class MainActivity : AppCompatActivity() {
 
     inner class WebAppBridge {
         @JavascriptInterface
-        fun onMenusExtracted(jsonStr: String) {
-            saveExtractedMenuMap(jsonStr)
-        }
-
-        @JavascriptInterface
         fun onSearchFormExtracted(jsonStr: String) {
             saveSearchFormInfo(jsonStr)
         }
@@ -456,7 +421,6 @@ class MainActivity : AppCompatActivity() {
         val path = uri.path?.lowercase() ?: ""
         val full = uri.toString().lowercase()
 
-        // 영상 본편 스트리밍 조각은 절대 차단하지 않음
         if (path.endsWith(".m3u8") || path.endsWith(".ts") || path.endsWith(".key") || path.endsWith(".vtt")) {
             return false
         }
@@ -498,7 +462,6 @@ class MainActivity : AppCompatActivity() {
             setSupportMultipleWindows(false)
             javaScriptCanOpenWindowsAutomatically = false
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-            // 모바일 실제 폭으로 즉시 고정하여 오른쪽→왼쪽 화면 쏠림 방지
             useWideViewPort = true
             loadWithOverviewMode = false
         }
@@ -542,24 +505,20 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
-                topProgressBar.progress = 15
+                topProgressBar.progress = 20
                 topProgressBar.visibility = View.VISIBLE
-                hideWebViewBriefly(view)
                 injectCleanerAndAdSkipper(view)
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
                 injectCleanerAndAdSkipper(view)
-                // HTML/CSS 반영 직후 즉시 화면을 열어 목록 전환 지연 제거
-                revealWebViewNow(view, 40L)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 topProgressBar.visibility = View.GONE
                 injectCleanerAndAdSkipper(view)
-                revealWebViewNow(view, 0L)
             }
         }
 
@@ -616,7 +575,6 @@ class MainActivity : AppCompatActivity() {
             (function() {
                 window.open = function() { return null; };
 
-                // 0. 가로 폭 고정, 슬라이드 애니메이션 차단, 상·하단 바 및 배너 즉시 숨김
                 var styleId = 'tvzoa-clean-ui-style';
                 if (!document.getElementById(styleId) && document.documentElement) {
                     var style = document.createElement('style');
@@ -701,28 +659,6 @@ class MainActivity : AppCompatActivity() {
                 function cleanPageFast() {
                     if (!document.body) return;
 
-                    // 1. 메뉴 링크 추출 (1회만 수행)
-                    if (!window.__tvzoaMenusSent) {
-                        var menuMap = {};
-                        var allLinks = document.querySelectorAll('a[href]');
-                        for (var i = 0; i < allLinks.length; i++) {
-                            var a = allLinks[i];
-                            var txt = (a.innerText || a.textContent || '').replace(/\s+/g, '');
-                            var href = a.href || '';
-                            if (!href || href.indexOf('http') !== 0) continue;
-                            if (txt === '영화' && !menuMap.movie) menuMap.movie = href;
-                            if (txt === '드라마' && !menuMap.drama) menuMap.drama = href;
-                            if (txt === '예능' && !menuMap.ent) menuMap.ent = href;
-                            if ((txt === '시사교양' || txt === '시사/교양' || txt === '교양') && !menuMap.doc) menuMap.doc = href;
-                            if ((txt === '전체콘텐츠' || txt === '전체보기') && !menuMap.all) menuMap.all = href;
-                        }
-                        if (window.AndroidBridge && Object.keys(menuMap).length > 0) {
-                            window.__tvzoaMenusSent = true;
-                            window.AndroidBridge.onMenusExtracted(JSON.stringify(menuMap));
-                        }
-                    }
-
-                    // 2. 검색 폼 추출 (1회만 수행)
                     if (!window.__tvzoaSearchSent) {
                         var inputs = document.querySelectorAll('input');
                         for (var j = 0; j < inputs.length; j++) {
@@ -743,7 +679,6 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    // 3. 상단 헤더, 빨간 공지 띠, 하단 고정 바 제거 (getComputedStyle 미사용으로 고속 처리)
                     var candidates = document.querySelectorAll('div, section, nav, header, footer, aside, p');
                     for (var k = 0; k < candidates.length; k++) {
                         var block = candidates[k];
@@ -765,7 +700,6 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
 
-                    // 4. 외부 링크 및 가로 배너 이미지 제거
                     var currentHost = location.hostname;
                     var anchors = document.querySelectorAll('a[href]');
                     for (var m = 0; m < anchors.length; m++) {
@@ -809,11 +743,9 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                // 5. 영상 재생 전 선행(프리롤) 광고 즉시 스킵
                 function skipPreRollAdsInDoc(doc) {
                     if (!doc) return;
                     try {
-                        // 광고 건너뛰기 / 닫기 버튼 자동 클릭
                         var btns = doc.querySelectorAll('button, a, div, span');
                         for (var i = 0; i < btns.length; i++) {
                             var b = btns[i];
@@ -823,7 +755,6 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
 
-                        // 짧은 선행 광고 비디오(45초 이하, 비-m3u8/비-blob) 즉시 종료 처리
                         var videos = doc.querySelectorAll('video');
                         for (var vIdx = 0; vIdx < videos.length; vIdx++) {
                             var v = videos[vIdx];
@@ -858,7 +789,6 @@ class MainActivity : AppCompatActivity() {
                 cleanPageFast();
                 runAdSkipperAllFrames();
 
-                // 프레임당 최대 1회(rAF)로 가볍게 실행하여 클릭/스크롤 버벅임 방지
                 if (!window.__tvzoaHooksInstalled && document.documentElement) {
                     window.__tvzoaHooksInstalled = true;
                     var rafPending = false;
