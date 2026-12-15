@@ -8,6 +8,8 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -52,6 +54,9 @@ class MainActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var revealRunnable: Runnable? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -75,6 +80,8 @@ class MainActivity : AppCompatActivity() {
 
         try {
             val wv = WebView(this)
+            wv.setBackgroundColor(Color.parseColor("#121212"))
+            wv.alpha = 0f
             webView = wv
             webViewContainer.addView(
                 wv,
@@ -88,6 +95,27 @@ class MainActivity : AppCompatActivity() {
         } catch (e: Exception) {
             showErrorOnScreen("브라우저 초기화 오류:\n${e.javaClass.simpleName}: ${e.message}")
         }
+    }
+
+    private fun hideWebViewUntilCleaned(wv: WebView?) {
+        if (wv == null) return
+        revealRunnable?.let { uiHandler.removeCallbacks(it) }
+        wv.alpha = 0f
+        val fallback = Runnable {
+            wv.alpha = 1f
+        }
+        revealRunnable = fallback
+        uiHandler.postDelayed(fallback, 1400L)
+    }
+
+    private fun revealWebViewSoon(wv: WebView?, delayMs: Long = 180L) {
+        if (wv == null) return
+        revealRunnable?.let { uiHandler.removeCallbacks(it) }
+        val reveal = Runnable {
+            wv.alpha = 1f
+        }
+        revealRunnable = reveal
+        uiHandler.postDelayed(reveal, delayMs)
     }
 
     private fun showErrorOnScreen(message: String) {
@@ -204,7 +232,7 @@ class MainActivity : AppCompatActivity() {
         }
         btnMenuAll.setOnClickListener {
             highlightMenu(btnMenuAll)
-            openCategoryMenu("all", listOf("전체 콘텐츠", "전체콘텐츠", "전체보기"))
+            openCategoryMenu("all", listOf("전체콘텐츠", "전체 콘텐츠", "전체보기"))
         }
 
         // 추후 사이트 주소 숫자 변경 시 '전체콘텐츠' 길게 누르면 도메인 수정 가능
@@ -242,8 +270,6 @@ class MainActivity : AppCompatActivity() {
             if (result == null || !result.contains("FOUND")) {
                 if (cachedUrl != null) {
                     wv.loadUrl(cachedUrl)
-                } else if (key == "all") {
-                    wv.loadUrl(getSavedUrl())
                 } else {
                     wv.loadUrl(getSavedUrl())
                 }
@@ -411,12 +437,19 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                hideWebViewUntilCleaned(view)
+                injectCleanerAndExtractor(view)
+            }
+
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                super.onPageCommitVisible(view, url)
                 injectCleanerAndExtractor(view)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 injectCleanerAndExtractor(view)
+                revealWebViewSoon(view, 220L)
             }
         }
 
@@ -464,43 +497,9 @@ class MainActivity : AppCompatActivity() {
             (function() {
                 window.open = function() { return null; };
 
-                // 1. 실제 햄버거 메뉴 내부 카테고리 링크 추출
-                var menuMap = {};
-                var anchors = Array.from(document.querySelectorAll('a[href]'));
-                anchors.forEach(function(a) {
-                    var txt = (a.innerText || a.textContent || '').replace(/\s+/g, '');
-                    var href = a.href || '';
-                    if (!href || href.indexOf('http') !== 0) return;
-                    if (txt === '영화' && !menuMap.movie) menuMap.movie = href;
-                    if (txt === '드라마' && !menuMap.drama) menuMap.drama = href;
-                    if (txt === '예능' && !menuMap.ent) menuMap.ent = href;
-                    if ((txt === '시사교양' || txt === '시사/교양' || txt === '교양') && !menuMap.doc) menuMap.doc = href;
-                    if ((txt === '전체콘텐츠' || txt === '전체보기') && !menuMap.all) menuMap.all = href;
-                });
-                if (window.AndroidBridge && Object.keys(menuMap).length > 0) {
-                    window.AndroidBridge.onMenusExtracted(JSON.stringify(menuMap));
-                }
-
-                // 2. 실제 검색 폼 정보 추출
-                var inputs = Array.from(document.querySelectorAll('input'));
-                var searchInput = inputs.find(function(el) {
-                    var ph = (el.getAttribute('placeholder') || '');
-                    var nm = (el.getAttribute('name') || '').toLowerCase();
-                    return ph.indexOf('검색') !== -1 || nm.indexOf('search') !== -1 || nm === 'q' || nm === 'keyword' || nm === 'stx';
-                });
-                if (searchInput && window.AndroidBridge) {
-                    var form = searchInput.closest('form');
-                    var actionUrl = form ? (form.action || location.origin + '/') : (location.origin + '/');
-                    var paramName = searchInput.getAttribute('name') || 'q';
-                    window.AndroidBridge.onSearchFormExtracted(JSON.stringify({
-                        action: actionUrl,
-                        param: paramName
-                    }));
-                }
-
-                // 3. 상단 웹 헤더, 빨간 공지 띠, 하단 고정 바(홈/검색/카테고리/앱다운로드), 배너 숨김
+                // 0. CSS 규칙을 최상단(documentElement)에 즉시 주입해 초기 깜빡임 차단
                 var styleId = 'tvzoa-clean-ui-style';
-                if (!document.getElementById(styleId)) {
+                if (!document.getElementById(styleId) && document.documentElement) {
                     var style = document.createElement('style');
                     style.id = styleId;
                     style.innerHTML = `
@@ -517,12 +516,14 @@ class MainActivity : AppCompatActivity() {
                         .notice, .top-notice, .alert-bar, marquee,
                         a[target="_blank"],
                         a[href*="urlmoum"],
+                        a[href*="jusozoa"],
                         [class*="banner"],
                         [id*="banner"],
-                        [class*="ad-box"],
-                        [class*="ad_box"],
-                        [id*="ad-box"],
-                        [id*="ad_box"],
+                        [class*="ad-"],
+                        [class*="ad_"],
+                        [id*="ad-"],
+                        [id*="ad_"],
+                        [class*="sponsor"],
                         .popup,
                         .modal-backdrop,
                         img[src*="banner"],
@@ -530,51 +531,187 @@ class MainActivity : AppCompatActivity() {
                         img[src*="/ads/"] {
                             display: none !important;
                             height: 0 !important;
+                            margin: 0 !important;
+                            padding: 0 !important;
                             overflow: hidden !important;
                         }
                     `;
-                    (document.head || document.documentElement).appendChild(style);
+                    document.documentElement.appendChild(style);
                 }
 
-                // 4. 클래스명이 난독화되었을 경우를 대비한 텍스트·고정위치 기반 상/하단 바 제거
-                var allBlocks = document.querySelectorAll('div, section, nav, header, footer');
-                allBlocks.forEach(function(el) {
+                function hideWithParent(el) {
+                    if (!el || el.dataset.tvzoaHidden === '1') return;
                     if (el.querySelector('video, iframe')) return;
-                    var text = (el.innerText || '').replace(/\s+/g, ' ');
-                    var cs = window.getComputedStyle(el);
+                    el.dataset.tvzoaHidden = '1';
+                    el.style.setProperty('display', 'none', 'important');
+                    el.style.setProperty('height', '0', 'important');
+                    el.style.setProperty('margin', '0', 'important');
+                    el.style.setProperty('padding', '0', 'important');
 
-                    // 상단 햄버거/티비좋아 헤더 또는 빨간 공지 바 제거
-                    if ((text.indexOf('티비좋아') !== -1 && text.length < 40) ||
-                        text.indexOf('새로운 다시보기 사이트 주소') !== -1) {
-                        el.style.setProperty('display', 'none', 'important');
+                    var p = el.parentElement;
+                    if (p && p !== document.body && p !== document.documentElement && !p.querySelector('video, iframe')) {
+                        var visibleKids = Array.from(p.children).filter(function(c) {
+                            return c.dataset.tvzoaHidden !== '1' && c.tagName !== 'SCRIPT' && c.tagName !== 'STYLE';
+                        });
+                        if (visibleKids.length === 0 && (p.innerText || '').trim().length < 25) {
+                            p.dataset.tvzoaHidden = '1';
+                            p.style.setProperty('display', 'none', 'important');
+                            p.style.setProperty('height', '0', 'important');
+                            p.style.setProperty('margin', '0', 'important');
+                            p.style.setProperty('padding', '0', 'important');
+                        }
+                    }
+                }
+
+                function cleanPage() {
+                    if (!document.body) return;
+
+                    // 1. 실제 햄버거 메뉴 링크 추출 (숨기기 전에 먼저 추출)
+                    var menuMap = {};
+                    var anchors = Array.from(document.querySelectorAll('a[href]'));
+                    anchors.forEach(function(a) {
+                        var txt = (a.innerText || a.textContent || '').replace(/\s+/g, '');
+                        var href = a.href || '';
+                        if (!href || href.indexOf('http') !== 0) return;
+                        if (txt === '영화' && !menuMap.movie) menuMap.movie = href;
+                        if (txt === '드라마' && !menuMap.drama) menuMap.drama = href;
+                        if (txt === '예능' && !menuMap.ent) menuMap.ent = href;
+                        if ((txt === '시사교양' || txt === '시사/교양' || txt === '교양') && !menuMap.doc) menuMap.doc = href;
+                        if ((txt === '전체콘텐츠' || txt === '전체보기') && !menuMap.all) menuMap.all = href;
+                    });
+                    if (window.AndroidBridge && Object.keys(menuMap).length > 0) {
+                        window.AndroidBridge.onMenusExtracted(JSON.stringify(menuMap));
                     }
 
-                    // 하단 홈/검색/카테고리/앱 다운로드 바 제거
-                    if (text.indexOf('앱 다운로드') !== -1 && text.indexOf('카테고리') !== -1 && text.length < 60) {
-                        el.style.setProperty('display', 'none', 'important');
+                    // 2. 실제 검색 폼 정보 추출
+                    var inputs = Array.from(document.querySelectorAll('input'));
+                    var searchInput = inputs.find(function(el) {
+                        var ph = (el.getAttribute('placeholder') || '');
+                        var nm = (el.getAttribute('name') || '').toLowerCase();
+                        return ph.indexOf('검색') !== -1 || nm.indexOf('search') !== -1 || nm === 'q' || nm === 'keyword' || nm === 'stx';
+                    });
+                    if (searchInput && window.AndroidBridge) {
+                        var form = searchInput.closest('form');
+                        var actionUrl = form ? (form.action || location.origin + '/') : (location.origin + '/');
+                        var paramName = searchInput.getAttribute('name') || 'q';
+                        window.AndroidBridge.onSearchFormExtracted(JSON.stringify({
+                            action: actionUrl,
+                            param: paramName
+                        }));
                     }
 
-                    // 화면 상단/하단에 고정(fixed/sticky)된 네비게이션 바 제거
-                    if (cs.position === 'fixed' || cs.position === 'sticky') {
-                        var rect = el.getBoundingClientRect();
-                        if (rect.height > 0 && rect.height <= 90) {
-                            if (rect.top <= 10 || rect.bottom >= window.innerHeight - 10) {
-                                el.style.setProperty('display', 'none', 'important');
+                    // 3. 상단 헤더(≡ 티비좋아 검색), 빨간 공지 띠(urlmoum.com), 하단 고정 바(홈/검색/카테고리/앱 다운로드) 제거
+                    var blocks = document.querySelectorAll('div, section, nav, header, footer, aside, p');
+                    blocks.forEach(function(el) {
+                        if (el.dataset.tvzoaHidden === '1') return;
+                        if (el.querySelector('video, iframe')) return;
+
+                        var text = (el.innerText || '').replace(/\s+/g, ' ').trim();
+                        var cs = window.getComputedStyle(el);
+
+                        // 상단 티비좋아 헤더 바
+                        if (text.indexOf('티비좋아') !== -1 && text.length < 60) {
+                            hideWithParent(el);
+                            return;
+                        }
+
+                        // 빨간 공지 띠 (urlmoum.com 안내)
+                        if (text.length < 130 && (
+                            text.indexOf('urlmoum') !== -1 ||
+                            text.indexOf('기억하고 확인하시면') !== -1 ||
+                            text.indexOf('다시보기 사이트 주소') !== -1
+                        )) {
+                            hideWithParent(el);
+                            return;
+                        }
+
+                        // 하단 네비게이션 바 (홈 / 검색 / 카테고리 / 앱 다운로드)
+                        if (text.length < 80 && (
+                            text.indexOf('앱 다운로드') !== -1 ||
+                            (text.indexOf('카테고리') !== -1 && text.indexOf('검색') !== -1)
+                        )) {
+                            hideWithParent(el);
+                            return;
+                        }
+
+                        // 상단·하단 고정(fixed / sticky) 바 제거
+                        if (cs.position === 'fixed' || cs.position === 'sticky') {
+                            var rect = el.getBoundingClientRect();
+                            if (rect.height > 0 && rect.height <= 100) {
+                                if (rect.top <= 15 || rect.bottom >= window.innerHeight - 15) {
+                                    hideWithParent(el);
+                                    return;
+                                }
                             }
                         }
-                    }
-                });
+                    });
 
-                // 5. 외부 광고 링크 숨김
-                var currentHost = location.hostname;
-                anchors.forEach(function(a) {
-                    try {
-                        var url = new URL(a.href, location.origin);
-                        if (url.hostname && url.hostname !== currentHost && !url.hostname.endsWith('.' + currentHost)) {
-                            a.style.setProperty('display', 'none', 'important');
+                    // 4. 외부 도메인 및 광고 리다이렉트 링크 제거
+                    var currentHost = location.hostname;
+                    anchors.forEach(function(a) {
+                        try {
+                            var rawHref = a.getAttribute('href') || '';
+                            var onclickAttr = a.getAttribute('onclick') || '';
+                            if (onclickAttr.indexOf('window.open') !== -1 ||
+                                rawHref.indexOf('banner') !== -1 ||
+                                rawHref.indexOf('/ad') !== -1 ||
+                                rawHref.indexOf('go.php') !== -1 ||
+                                rawHref.indexOf('link.php') !== -1) {
+                                hideWithParent(a);
+                                return;
+                            }
+                            var url = new URL(a.href, location.origin);
+                            if (url.hostname && url.hostname !== currentHost && !url.hostname.endsWith('.' + currentHost)) {
+                                hideWithParent(a);
+                            }
+                        } catch (e) {}
+                    });
+
+                    // 5. 가로로 긴 배너 이미지 제거 (HAPPY TOTO, 주소좋아, 텔레그램, 릴게임 등)
+                    var imgs = document.querySelectorAll('img');
+                    imgs.forEach(function(img) {
+                        var rect = img.getBoundingClientRect();
+                        var nw = img.naturalWidth || 0;
+                        var nh = img.naturalHeight || 0;
+                        var alt = (img.getAttribute('alt') || '') + ' ' + (img.getAttribute('src') || '');
+
+                        var isWideRender = (rect.width >= 200 && rect.height > 0 && (rect.width / rect.height) >= 2.0);
+                        var isWideNatural = (nw >= 300 && nh > 0 && (nw / nh) >= 2.0);
+                        var isAdKeyword = /토토|먹튀|릴게임|카지노|텔레그램|광고문의|주소좋아|urlmoum|jusozoa|banner/i.test(alt);
+
+                        if (isWideRender || isWideNatural || isAdKeyword) {
+                            var wrapLink = img.closest('a');
+                            if (wrapLink) {
+                                hideWithParent(wrapLink);
+                            } else {
+                                hideWithParent(img);
+                            }
                         }
-                    } catch (e) {}
-                });
+                    });
+                }
+
+                cleanPage();
+
+                // 동적으로 늦게 추가되는 헤더·공지·배너를 실시간 감지해 즉시 숨김
+                if (!window.__tvzoaObserverInstalled && document.documentElement) {
+                    window.__tvzoaObserverInstalled = true;
+                    var observer = new MutationObserver(function() {
+                        cleanPage();
+                    });
+                    observer.observe(document.documentElement, {
+                        childList: true,
+                        subtree: true
+                    });
+
+                    var ticks = 0;
+                    var intervalId = setInterval(function() {
+                        cleanPage();
+                        ticks++;
+                        if (ticks >= 25) {
+                            clearInterval(intervalId);
+                        }
+                    }, 250);
+                }
             })();
         """.trimIndent()
 
