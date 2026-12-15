@@ -13,8 +13,10 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -49,6 +51,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var fullscreenContainer: FrameLayout
     private lateinit var topProgressBar: ProgressBar
 
+    private lateinit var topMenuBar: LinearLayout
+    private lateinit var topSearchBar: LinearLayout
+    private lateinit var playerControlBar: LinearLayout
+    private lateinit var btnVideoPlayPause: Button
+    private lateinit var btnVideoFullscreen: Button
+
     private lateinit var btnMenuMovie: Button
     private lateinit var btnMenuDrama: Button
     private lateinit var btnMenuEnt: Button
@@ -61,6 +69,7 @@ class MainActivity : AppCompatActivity() {
     private val defaultUrl = "https://tvzoa04.live/"
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var isExpandedFullscreen = false
 
     private val blockedAdHosts = listOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
@@ -81,6 +90,12 @@ class MainActivity : AppCompatActivity() {
         mainContainer = findViewById(R.id.mainContainer)
         fullscreenContainer = findViewById(R.id.fullscreenContainer)
 
+        topMenuBar = findViewById(R.id.topMenuBar)
+        topSearchBar = findViewById(R.id.topSearchBar)
+        playerControlBar = findViewById(R.id.playerControlBar)
+        btnVideoPlayPause = findViewById(R.id.btnVideoPlayPause)
+        btnVideoFullscreen = findViewById(R.id.btnVideoFullscreen)
+
         btnMenuMovie = findViewById(R.id.btnMenuMovie)
         btnMenuDrama = findViewById(R.id.btnMenuDrama)
         btnMenuEnt = findViewById(R.id.btnMenuEnt)
@@ -93,6 +108,7 @@ class MainActivity : AppCompatActivity() {
         applyRemoteFocusStyles()
         setupTopMenus()
         setupTopSearch()
+        setupPlayerControls()
         setupBackNavigation()
 
         try {
@@ -128,7 +144,6 @@ class MainActivity : AppCompatActivity() {
             setupWebView(wv)
             wv.loadUrl(getSavedUrl())
 
-            // TV 기기에서 실행 시 첫 포커스를 상단 '전체콘텐츠'에 명확히 배치
             if (isTvDevice()) {
                 btnMenuAll.requestFocus()
             }
@@ -175,6 +190,8 @@ class MainActivity : AppCompatActivity() {
         etSearch.background = createFocusDrawable(Color.parseColor("#2E2E2E"), Color.parseColor("#3C3C3C"), 6f)
         btnClearSearch.background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#383838"), 6f)
         btnSearch.background = createFocusDrawable(Color.parseColor("#2E7D32"), Color.parseColor("#388E3C"), 6f)
+        btnVideoPlayPause.background = createFocusDrawable(Color.parseColor("#263238"), Color.parseColor("#37474F"), 6f)
+        btnVideoFullscreen.background = createFocusDrawable(Color.parseColor("#263238"), Color.parseColor("#37474F"), 6f)
     }
 
     private fun showErrorOnScreen(message: String) {
@@ -296,7 +313,6 @@ class MainActivity : AppCompatActivity() {
                 false
             }
         }
-        // TV 리모컨에서 검색창 지나갈 때 키보드가 강제로 뜨지 않고, 확인(OK) 버튼을 누를 때만 입력창 활성화
         etSearch.setOnKeyListener { _, keyCode, event ->
             if (event.action == KeyEvent.ACTION_DOWN &&
                 (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
@@ -310,15 +326,237 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupPlayerControls() {
+        btnVideoPlayPause.setOnClickListener {
+            togglePlayPauseOnPlayer()
+        }
+        btnVideoFullscreen.setOnClickListener {
+            if (isExpandedFullscreen) {
+                exitExpandedFullscreen()
+            } else {
+                enterExpandedFullscreen()
+            }
+        }
+    }
+
+    private fun updatePlayerBarVisibility(visible: Boolean) {
+        runOnUiThread {
+            if (isExpandedFullscreen || customView != null) {
+                playerControlBar.visibility = View.GONE
+                return@runOnUiThread
+            }
+            val wasGone = playerControlBar.visibility != View.VISIBLE
+            playerControlBar.visibility = if (visible) View.VISIBLE else View.GONE
+            if (visible && wasGone && isTvDevice()) {
+                btnVideoPlayPause.requestFocus()
+            }
+        }
+    }
+
+    private fun simulateCenterTapOnWebView(cssX: Float, cssY: Float) {
+        val wv = webView ?: return
+        if (wv.width <= 0 || wv.height <= 0) return
+
+        val density = resources.displayMetrics.density
+        val targetX = if (cssX > 0f) (cssX * density) else (wv.width / 2f)
+        val targetY = if (cssY > 0f) (cssY * density) else (wv.height / 2f)
+
+        val clampedX = targetX.coerceIn(2f, (wv.width - 2).toFloat())
+        val clampedY = targetY.coerceIn(2f, (wv.height - 2).toFloat())
+
+        val downTime = SystemClock.uptimeMillis()
+        val downEvent = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, clampedX, clampedY, 0)
+        val upEvent = MotionEvent.obtain(downTime, downTime + 45L, MotionEvent.ACTION_UP, clampedX, clampedY, 0)
+        wv.dispatchTouchEvent(downEvent)
+        wv.dispatchTouchEvent(upEvent)
+        downEvent.recycle()
+        upEvent.recycle()
+    }
+
+    private fun togglePlayPauseOnPlayer() {
+        val wv = webView ?: return
+        val js = """
+            (function() {
+                var targetEl = null;
+                var videos = document.querySelectorAll('video');
+                for (var i = 0; i < videos.length; i++) {
+                    var r = videos[i].getBoundingClientRect();
+                    if (r.width > 120 && r.height > 80) {
+                        targetEl = videos[i];
+                        if (videos[i].paused) {
+                            videos[i].play();
+                        } else {
+                            videos[i].pause();
+                        }
+                        break;
+                    }
+                }
+                if (!targetEl) {
+                    var iframes = document.querySelectorAll('iframe');
+                    for (var j = 0; j < iframes.length; j++) {
+                        if (iframes[j].dataset && iframes[j].dataset.tvzoaHidden === '1') continue;
+                        var ir = iframes[j].getBoundingClientRect();
+                        if (ir.width > 150 && ir.height > 100) {
+                            targetEl = iframes[j];
+                            break;
+                        }
+                    }
+                }
+                if (targetEl) {
+                    var rect = targetEl.getBoundingClientRect();
+                    return JSON.stringify({
+                        hasVideoTag: targetEl.tagName === 'VIDEO',
+                        cx: rect.left + rect.width / 2,
+                        cy: rect.top + rect.height / 2
+                    });
+                }
+                return '';
+            })();
+        """.trimIndent()
+
+        wv.evaluateJavascript(js) { raw ->
+            val cleaned = raw?.trim()?.removeSurrounding("\"")?.replace("\\\"", "\"") ?: ""
+            if (cleaned.startsWith("{")) {
+                try {
+                    val obj = JSONObject(cleaned)
+                    val hasVideoTag = obj.optBoolean("hasVideoTag", false)
+                    val cx = obj.optDouble("cx", -1.0).toFloat()
+                    val cy = obj.optDouble("cy", -1.0).toFloat()
+                    if (!hasVideoTag) {
+                        // 교차 도메인 iframe 플레이어는 중앙 좌표에 실제 터치 이벤트를 전달해 재생/일시정지 토글
+                        simulateCenterTapOnWebView(cx, cy)
+                    }
+                } catch (_: Exception) {
+                    simulateCenterTapOnWebView(-1f, -1f)
+                }
+            } else {
+                simulateCenterTapOnWebView(-1f, -1f)
+            }
+            Toast.makeText(this, "⏯ 재생 / 일시정지", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun enterExpandedFullscreen() {
+        val wv = webView ?: return
+        val js = """
+            (function() {
+                var target = null;
+                var videos = document.querySelectorAll('video');
+                for (var i = 0; i < videos.length; i++) {
+                    var vr = videos[i].getBoundingClientRect();
+                    if (vr.width > 120 && vr.height > 80) {
+                        target = videos[i];
+                        break;
+                    }
+                }
+                if (!target) {
+                    var iframes = document.querySelectorAll('iframe');
+                    for (var j = 0; j < iframes.length; j++) {
+                        if (iframes[j].dataset && iframes[j].dataset.tvzoaHidden === '1') continue;
+                        var ir = iframes[j].getBoundingClientRect();
+                        if (ir.width > 150 && ir.height > 100) {
+                            target = iframes[j];
+                            break;
+                        }
+                    }
+                }
+                if (!target) return 'NO_PLAYER';
+
+                window.__tvzoaFullscreenTarget = target;
+                window.__tvzoaSavedStyle = target.getAttribute('style') || '';
+
+                target.style.setProperty('position', 'fixed', 'important');
+                target.style.setProperty('top', '0', 'important');
+                target.style.setProperty('left', '0', 'important');
+                target.style.setProperty('width', '100vw', 'important');
+                target.style.setProperty('height', '100vh', 'important');
+                target.style.setProperty('max-width', '100vw', 'important');
+                target.style.setProperty('max-height', '100vh', 'important');
+                target.style.setProperty('z-index', '2147483647', 'important');
+                target.style.setProperty('background', '#000000', 'important');
+                target.style.setProperty('margin', '0', 'important');
+                target.style.setProperty('padding', '0', 'important');
+                target.style.setProperty('border', 'none', 'important');
+
+                document.documentElement.style.setProperty('overflow', 'hidden', 'important');
+                document.body.style.setProperty('overflow', 'hidden', 'important');
+                return 'EXPANDED';
+            })();
+        """.trimIndent()
+
+        wv.evaluateJavascript(js) { raw ->
+            val res = raw?.replace("\"", "") ?: ""
+            if (res == "EXPANDED") {
+                isExpandedFullscreen = true
+                topMenuBar.visibility = View.GONE
+                topSearchBar.visibility = View.GONE
+                playerControlBar.visibility = View.GONE
+                requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                wv.requestFocus()
+                Toast.makeText(
+                    this,
+                    "전체화면 전환됨 (확인: 재생/일시정지, 뒤로: 일반화면)",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else {
+                Toast.makeText(this, "재생 중인 영상 플레이어를 찾지 못했습니다.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun exitExpandedFullscreen() {
+        val wv = webView ?: return
+        val js = """
+            (function() {
+                var target = window.__tvzoaFullscreenTarget;
+                if (target) {
+                    var prev = window.__tvzoaSavedStyle || '';
+                    if (prev) {
+                        target.setAttribute('style', prev);
+                    } else {
+                        target.removeAttribute('style');
+                    }
+                    window.__tvzoaFullscreenTarget = null;
+                }
+                document.documentElement.style.removeProperty('overflow');
+                document.body.style.removeProperty('overflow');
+                return 'RESTORED';
+            })();
+        """.trimIndent()
+
+        wv.evaluateJavascript(js, null)
+        isExpandedFullscreen = false
+        topMenuBar.visibility = View.VISIBLE
+        topSearchBar.visibility = View.VISIBLE
+        playerControlBar.visibility = View.VISIBLE
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (isTvDevice()) {
+            btnVideoFullscreen.requestFocus()
+        }
+    }
+
+    private fun exitNativeCustomView() {
+        if (customView == null) return
+        fullscreenContainer.removeView(customView)
+        fullscreenContainer.visibility = View.GONE
+        mainContainer.visibility = View.VISIBLE
+        customViewCallback?.onCustomViewHidden()
+        customView = null
+        customViewCallback = null
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+
     private fun setupBackNavigation() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (customView != null) {
-                    exitFullscreen()
-                } else if (webView?.canGoBack() == true) {
-                    webView?.goBack()
-                } else {
-                    finish()
+                when {
+                    customView != null -> exitNativeCustomView()
+                    isExpandedFullscreen -> exitExpandedFullscreen()
+                    webView?.canGoBack() == true -> webView?.goBack()
+                    else -> finish()
                 }
             }
         })
@@ -328,46 +566,52 @@ class MainActivity : AppCompatActivity() {
         val keyCode = event.keyCode
         val action = event.action
 
-        // 1. 리모컨 전용 미디어 버튼 (재생 / 일시정지 / 되감기 / 빨리감기)
+        // 1. 전체화면 상태에서 뒤로 가기(Back) 버튼은 무조건 일반 화면으로 복귀
+        if (keyCode == KeyEvent.KEYCODE_BACK && (customView != null || isExpandedFullscreen)) {
+            if (action == KeyEvent.ACTION_UP) {
+                if (customView != null) {
+                    exitNativeCustomView()
+                } else {
+                    exitExpandedFullscreen()
+                }
+            }
+            return true
+        }
+
+        // 2. 리모컨 전용 미디어 버튼 (재생 / 일시정지 / 되감기 / 빨리감기)
         if (action == KeyEvent.ACTION_DOWN) {
             when (keyCode) {
-                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                    controlVideoPlayback("TOGGLE")
-                    return true
-                }
-                KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                    controlVideoPlayback("PLAY")
-                    return true
-                }
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                KeyEvent.KEYCODE_MEDIA_PLAY,
                 KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                    controlVideoPlayback("PAUSE")
+                    togglePlayPauseOnPlayer()
                     return true
                 }
                 KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                    controlVideoPlayback("SEEK_BACK")
+                    seekVideo(-10)
                     return true
                 }
                 KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                    controlVideoPlayback("SEEK_FORWARD")
+                    seekVideo(10)
                     return true
                 }
             }
         }
 
-        // 2. 영상 전체화면 재생 중 리모컨 확인(OK) 및 좌/우 방향키 제어
-        if (customView != null) {
+        // 3. 전체화면 재생 중 리모컨 확인(OK) 버튼 = 재생/일시정지, 좌/우 = 10초 이동
+        if (customView != null || isExpandedFullscreen) {
             if (action == KeyEvent.ACTION_DOWN) {
                 when (keyCode) {
                     KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
-                        controlVideoPlayback("TOGGLE")
+                        togglePlayPauseOnPlayer()
                         return true
                     }
                     KeyEvent.KEYCODE_DPAD_LEFT -> {
-                        controlVideoPlayback("SEEK_BACK")
+                        seekVideo(-10)
                         return true
                     }
                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                        controlVideoPlayback("SEEK_FORWARD")
+                        seekVideo(10)
                         return true
                     }
                 }
@@ -381,10 +625,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // 3. 검색창/상단 메뉴에서 아래 방향키 누르면 웹뷰 포스터 영역으로 자연스럽게 포커스 이동
+        // 4. 검색창/제어 바에서 아래 방향키 누르면 웹뷰 포스터 영역으로 포커스 이동
         if (action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
             val focused = currentFocus
-            if (focused == etSearch || focused == btnClearSearch || focused == btnSearch) {
+            if (playerControlBar.visibility == View.VISIBLE &&
+                (focused == etSearch || focused == btnClearSearch || focused == btnSearch)
+            ) {
+                btnVideoPlayPause.requestFocus()
+                return true
+            }
+            if (focused == etSearch || focused == btnClearSearch || focused == btnSearch ||
+                focused == btnVideoPlayPause || focused == btnVideoFullscreen
+            ) {
                 webView?.requestFocus()
                 focusFirstVisibleItemInWebView()
                 return true
@@ -394,15 +646,27 @@ class MainActivity : AppCompatActivity() {
         return super.dispatchKeyEvent(event)
     }
 
+    private fun seekVideo(deltaSeconds: Int) {
+        val js = """
+            (function() {
+                var d = $deltaSeconds;
+                var videos = document.querySelectorAll('video');
+                for (var i = 0; i < videos.length; i++) {
+                    var v = videos[i];
+                    var maxT = isFinite(v.duration) ? v.duration : (v.currentTime + d);
+                    v.currentTime = Math.max(0, Math.min(maxT, v.currentTime + d));
+                }
+            })();
+        """.trimIndent()
+        webView?.evaluateJavascript(js, null)
+        val label = if (deltaSeconds < 0) "⏪ 10초 뒤로" else "⏩ 10초 앞으로"
+        Toast.makeText(this, label, Toast.LENGTH_SHORT).show()
+    }
+
     private fun focusFirstVisibleItemInWebView() {
         val js = """
             (function() {
-                var active = document.activeElement;
-                if (active && active !== document.body && active !== document.documentElement) {
-                    active.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                    return;
-                }
-                var links = Array.from(document.querySelectorAll('a[href], button, video'));
+                var links = Array.from(document.querySelectorAll('a[href], button'));
                 var target = links.find(function(el) {
                     if (el.dataset && el.dataset.tvzoaHidden === '1') return false;
                     var r = el.getBoundingClientRect();
@@ -415,75 +679,6 @@ class MainActivity : AppCompatActivity() {
             })();
         """.trimIndent()
         webView?.evaluateJavascript(js, null)
-    }
-
-    private fun controlVideoPlayback(command: String) {
-        val js = """
-            (function() {
-                var cmd = '$command';
-                function applyToDoc(doc) {
-                    if (!doc) return null;
-                    var videos = doc.querySelectorAll('video');
-                    for (var i = 0; i < videos.length; i++) {
-                        var v = videos[i];
-                        if (cmd === 'TOGGLE') {
-                            if (v.paused) {
-                                v.play();
-                                return 'PLAYING';
-                            } else {
-                                v.pause();
-                                return 'PAUSED';
-                            }
-                        } else if (cmd === 'PLAY') {
-                            v.play();
-                            return 'PLAYING';
-                        } else if (cmd === 'PAUSE') {
-                            v.pause();
-                            return 'PAUSED';
-                        } else if (cmd === 'SEEK_BACK') {
-                            v.currentTime = Math.max(0, v.currentTime - 10);
-                            return 'BACK_10';
-                        } else if (cmd === 'SEEK_FORWARD') {
-                            var maxT = isFinite(v.duration) ? v.duration : (v.currentTime + 10);
-                            v.currentTime = Math.min(maxT, v.currentTime + 10);
-                            return 'FWD_10';
-                        }
-                    }
-                    // video 태그 직접 접근이 막힌 플레이어 버튼 대체 클릭
-                    if (cmd === 'TOGGLE' || cmd === 'PLAY' || cmd === 'PAUSE') {
-                        var playBtn = doc.querySelector('.vjs-play-control, .jw-icon-playback, .plyr__control[data-plyr="play"], button[aria-label*="Play"], button[aria-label*="Pause"], button[title*="재생"], button[title*="일시정지"]');
-                        if (playBtn && typeof playBtn.click === 'function') {
-                            playBtn.click();
-                            return 'BTN_CLICKED';
-                        }
-                    }
-                    return null;
-                }
-
-                var res = applyToDoc(document);
-                if (res) return res;
-
-                var frames = document.querySelectorAll('iframe');
-                for (var j = 0; j < frames.length; j++) {
-                    try {
-                        var fDoc = frames[j].contentDocument || (frames[j].contentWindow && frames[j].contentWindow.document);
-                        var fRes = applyToDoc(fDoc);
-                        if (fRes) return fRes;
-                    } catch (e) {}
-                }
-                return 'NONE';
-            })();
-        """.trimIndent()
-
-        webView?.evaluateJavascript(js) { raw ->
-            val result = raw?.replace("\"", "") ?: ""
-            when (result) {
-                "PLAYING" -> Toast.makeText(this, "▶ 재생", Toast.LENGTH_SHORT).show()
-                "PAUSED" -> Toast.makeText(this, "⏸ 일시정지", Toast.LENGTH_SHORT).show()
-                "BACK_10" -> Toast.makeText(this, "⏪ 10초 뒤로", Toast.LENGTH_SHORT).show()
-                "FWD_10" -> Toast.makeText(this, "⏩ 10초 앞으로", Toast.LENGTH_SHORT).show()
-            }
-        }
     }
 
     private fun isChosungOnly(text: String): Boolean {
@@ -631,9 +826,18 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun onPlayerStateChanged(hasPlayer: Boolean) {
+            updatePlayerBarVisibility(hasPlayer)
+        }
+
+        @JavascriptInterface
         fun onWebViewTopReached() {
             runOnUiThread {
-                etSearch.requestFocus()
+                if (playerControlBar.visibility == View.VISIBLE) {
+                    btnVideoPlayPause.requestFocus()
+                } else {
+                    etSearch.requestFocus()
+                }
             }
         }
     }
@@ -733,6 +937,11 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                if (isExpandedFullscreen) {
+                    exitExpandedFullscreen()
+                }
+                val isPlayUrl = (url ?: "").contains("play.php")
+                updatePlayerBarVisibility(isPlayUrl)
                 topProgressBar.progress = 20
                 topProgressBar.visibility = View.VISIBLE
                 injectCleanerAndAdSkipper(view)
@@ -781,21 +990,9 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onHideCustomView() {
-                exitFullscreen()
+                exitNativeCustomView()
             }
         }
-    }
-
-    private fun exitFullscreen() {
-        if (customView == null) return
-        fullscreenContainer.removeView(customView)
-        fullscreenContainer.visibility = View.GONE
-        mainContainer.visibility = View.VISIBLE
-        customViewCallback?.onCustomViewHidden()
-        customView = null
-        customViewCallback = null
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     private fun injectCleanerAndAdSkipper(view: WebView?) {
@@ -821,7 +1018,6 @@ class MainActivity : AppCompatActivity() {
                             transition: none !important;
                             animation-duration: 0.001s !important;
                         }
-                        /* TV 리모컨 방향키 이동 시 현재 선택된 포스터·버튼 강조 */
                         a:focus, button:focus, input:focus, [tabindex]:focus, video:focus {
                             outline: 3px solid #FFD54F !important;
                             outline-offset: 2px !important;
@@ -957,7 +1153,6 @@ class MainActivity : AppCompatActivity() {
                             if (u.hostname && u.hostname !== currentHost && !u.hostname.endsWith('.' + currentHost)) {
                                 hideElementAndEmptyParent(link);
                             } else {
-                                // 정상 내부 링크는 리모컨 방향키로 선택 가능하도록 보장
                                 if (!link.hasAttribute('tabindex')) {
                                     link.setAttribute('tabindex', '0');
                                 }
@@ -983,9 +1178,26 @@ class MainActivity : AppCompatActivity() {
                             hideElementAndEmptyParent(wrapA || img);
                         }
                     }
+
+                    // 재생 페이지(플레이어 iframe 또는 video 존재) 감지 후 상단 제어 바 표시
+                    var hasPlayer = location.href.indexOf('play.php') !== -1 || document.querySelector('video') !== null;
+                    if (!hasPlayer) {
+                        var frames = document.querySelectorAll('iframe');
+                        for (var f = 0; f < frames.length; f++) {
+                            if (frames[f].dataset && frames[f].dataset.tvzoaHidden === '1') continue;
+                            var fr = frames[f].getBoundingClientRect();
+                            if (fr.width > 150 && fr.height > 100) {
+                                hasPlayer = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (window.AndroidBridge && window.AndroidBridge.onPlayerStateChanged) {
+                        window.AndroidBridge.onPlayerStateChanged(hasPlayer);
+                    }
                 }
 
-                function skipPreRollAdsInDoc(doc) {
+                function skipPreRollAdsAndPreferHighQuality(doc) {
                     if (!doc) return;
                     try {
                         var btns = doc.querySelectorAll('button, a, div, span');
@@ -994,6 +1206,28 @@ class MainActivity : AppCompatActivity() {
                             var t = (b.innerText || '').replace(/\s+/g, '');
                             if (t === '광고건너뛰기' || t === '건너뛰기' || t === 'SkipAd' || t === 'SkipAds' || t === 'SKIP') {
                                 if (typeof b.click === 'function') b.click();
+                            }
+                        }
+
+                        // 다중 화질 메뉴가 제공되는 플레이어일 경우 최고 화질(1080p > 720p) 우선 선택 시도
+                        if (!doc.__tvzoaQualityChecked) {
+                            var qItems = doc.querySelectorAll('[data-quality], .vjs-menu-item, .jw-settings-content-item, .plyr__menu__container button');
+                            var bestItem = null;
+                            var bestScore = 0;
+                            for (var q = 0; q < qItems.length; q++) {
+                                var qt = (qItems[q].innerText || qItems[q].getAttribute('data-quality') || '').toLowerCase();
+                                var score = 0;
+                                if (qt.indexOf('1080') !== -1) score = 1080;
+                                else if (qt.indexOf('720') !== -1) score = 720;
+                                else if (qt.indexOf('480') !== -1) score = 480;
+                                if (score > bestScore) {
+                                    bestScore = score;
+                                    bestItem = qItems[q];
+                                }
+                            }
+                            if (bestItem && bestScore >= 720 && typeof bestItem.click === 'function') {
+                                doc.__tvzoaQualityChecked = true;
+                                bestItem.click();
                             }
                         }
 
@@ -1018,12 +1252,12 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 function runAdSkipperAllFrames() {
-                    skipPreRollAdsInDoc(document);
+                    skipPreRollAdsAndPreferHighQuality(document);
                     var frames = document.querySelectorAll('iframe');
                     for (var i = 0; i < frames.length; i++) {
                         try {
                             var fDoc = frames[i].contentDocument || (frames[i].contentWindow && frames[i].contentWindow.document);
-                            if (fDoc) skipPreRollAdsInDoc(fDoc);
+                            if (fDoc) skipPreRollAdsAndPreferHighQuality(fDoc);
                         } catch (e) {}
                     }
                 }
@@ -1034,7 +1268,6 @@ class MainActivity : AppCompatActivity() {
                 if (!window.__tvzoaHooksInstalled && document.documentElement) {
                     window.__tvzoaHooksInstalled = true;
 
-                    // 리모컨 방향키로 포스터 이동 시 화면 중앙으로 자동 스크롤
                     document.addEventListener('focusin', function(e) {
                         var el = e.target;
                         if (el && typeof el.scrollIntoView === 'function') {
@@ -1042,7 +1275,6 @@ class MainActivity : AppCompatActivity() {
                         }
                     }, true);
 
-                    // 페이지 최상단 포스터에서 위쪽 방향키 누르면 상단 검색창으로 포커스 복귀
                     document.addEventListener('keydown', function(e) {
                         if (e.keyCode === 38 && window.scrollY <= 30) {
                             var active = document.activeElement;
