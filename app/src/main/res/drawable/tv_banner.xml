@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="320dp"
+    android:height="180dp"
+    android:viewportWidth="320"
+    android:viewportHeight="180">
+
+    <!-- TV 런처 와이드 카드 배경 -->
+    <path
+        android:fillColor="#18222C"
+        android:pathData="M 0,0 L 320,0 L 320,180 L 0,180 Z" />
+
+    <!-- 상단 V자 TV 안테나 -->
+    <path
+        android:pathData="M 145,42 L 160,55 L 175,42"
+        android:strokeColor="#FFD54F"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.2" />
+
+    <!-- TV 모니터 프레임 -->
+    <path
+        android:fillColor="#101820"
+        android:pathData="M 122,55 L 198,55 A 8,8 0 0 1 206,63 L 206,110 A 8,8 0 0 1 198,118 L 122,118 A 8,8 0 0 1 114,110 L 114,63 A 8,8 0 0 1 122,55 Z"
+        android:strokeColor="#FFD54F"
+        android:strokeWidth="4.5" />
+
+    <!-- 하단 TV 받침대 -->
+    <path
+        android:pathData="M 160,118 L 160,128 M 138,128 L 182,128"
+        android:strokeColor="#FFD54F"
+        android:strokeLineCap="round"
+        android:strokeWidth="4.5" />
+
+    <!-- 화면 내부 'T' 글자 -->
+    <path
+        android:pathData="M 132,73 L 156,73 M 144,73 L 144,100"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeWidth="5.5" />
+
+    <!-- 화면 내부 'V' 글자 -->
+    <path
+        android:pathData="M 164,73 L 176,100 L 188,73"
+        android:strokeColor="#FFD54F"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.5" />
+</vector>
+<!-- END OF FILE -->
