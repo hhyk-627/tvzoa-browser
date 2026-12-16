@@ -14,6 +14,7 @@ import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import android.text.InputType
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -53,6 +54,11 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var topMenuBar: LinearLayout
     private lateinit var topSearchBar: LinearLayout
+    private lateinit var paginationBar: LinearLayout
+    private lateinit var btnPrevPage: Button
+    private lateinit var btnPageIndicator: Button
+    private lateinit var btnNextPage: Button
+
     private lateinit var playerControlBar: LinearLayout
     private lateinit var btnVideoPlayPause: Button
     private lateinit var btnVideoFullscreen: Button
@@ -71,6 +77,9 @@ class MainActivity : AppCompatActivity() {
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isExpandedFullscreen = false
     private var resourceInjectCount = 0
+
+    private var currentPageNum = 1
+    private var totalPageNum = 1
 
     private val blockedAdHosts = listOf(
         "doubleclick.net", "googlesyndication.com", "googleadservices.com",
@@ -93,6 +102,11 @@ class MainActivity : AppCompatActivity() {
 
         topMenuBar = findViewById(R.id.topMenuBar)
         topSearchBar = findViewById(R.id.topSearchBar)
+        paginationBar = findViewById(R.id.paginationBar)
+        btnPrevPage = findViewById(R.id.btnPrevPage)
+        btnPageIndicator = findViewById(R.id.btnPageIndicator)
+        btnNextPage = findViewById(R.id.btnNextPage)
+
         playerControlBar = findViewById(R.id.playerControlBar)
         btnVideoPlayPause = findViewById(R.id.btnVideoPlayPause)
         btnVideoFullscreen = findViewById(R.id.btnVideoFullscreen)
@@ -109,6 +123,7 @@ class MainActivity : AppCompatActivity() {
         applyRemoteFocusStyles()
         setupTopMenus()
         setupTopSearch()
+        setupPaginationControls()
         setupPlayerControls()
         setupBackNavigation()
 
@@ -191,6 +206,9 @@ class MainActivity : AppCompatActivity() {
         etSearch.background = createFocusDrawable(Color.parseColor("#2E2E2E"), Color.parseColor("#3C3C3C"), 6f)
         btnClearSearch.background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#383838"), 6f)
         btnSearch.background = createFocusDrawable(Color.parseColor("#2E7D32"), Color.parseColor("#388E3C"), 6f)
+        btnPrevPage.background = createFocusDrawable(Color.parseColor("#263238"), Color.parseColor("#37474F"), 6f)
+        btnPageIndicator.background = createFocusDrawable(Color.parseColor("#222B35"), Color.parseColor("#323F4B"), 6f)
+        btnNextPage.background = createFocusDrawable(Color.parseColor("#263238"), Color.parseColor("#37474F"), 6f)
         btnVideoPlayPause.background = createFocusDrawable(Color.parseColor("#263238"), Color.parseColor("#37474F"), 6f)
         btnVideoFullscreen.background = createFocusDrawable(Color.parseColor("#263238"), Color.parseColor("#37474F"), 6f)
     }
@@ -327,6 +345,151 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setupPaginationControls() {
+        btnPrevPage.setOnClickListener {
+            if (currentPageNum > 1) {
+                navigateToPage(currentPageNum - 1)
+            } else {
+                Toast.makeText(this, "첫 페이지입니다.", Toast.LENGTH_SHORT).show()
+            }
+        }
+        btnNextPage.setOnClickListener {
+            if (currentPageNum < totalPageNum) {
+                navigateToPage(currentPageNum + 1)
+            } else {
+                Toast.makeText(this, "마지막 페이지입니다.", Toast.LENGTH_SHORT).show()
+            }
+        }
+        btnPageIndicator.setOnClickListener {
+            showPageJumpDialog()
+        }
+    }
+
+    private fun showPageJumpDialog() {
+        if (totalPageNum <= 1) return
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            hint = "1 ~ $totalPageNum"
+            setText(currentPageNum.toString())
+            setSelection(text.length)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("페이지 바로 이동")
+            .setMessage("이동할 페이지 번호를 입력하세요 (1 ~ $totalPageNum)")
+            .setView(input)
+            .setPositiveButton("이동") { _, _ ->
+                val target = input.text.toString().trim().toIntOrNull()
+                if (target != null && target in 1..totalPageNum) {
+                    navigateToPage(target)
+                } else {
+                    Toast.makeText(this, "1부터 $totalPageNum 사이의 번호를 입력하세요.", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
+    private fun navigateToPage(targetPage: Int) {
+        val wv = webView ?: return
+        val isNext = targetPage == currentPageNum + 1
+        val isPrev = targetPage == currentPageNum - 1
+
+        val js = """
+            (function() {
+                var target = $targetPage;
+                var isNext = $isNext;
+                var isPrev = $isPrev;
+                var candidates = Array.from(document.querySelectorAll('a, button, [onclick], [data-page]'));
+
+                // 1. 페이지에 직접 존재하는 다음/이전 또는 목표 페이지 번호 요소 클릭
+                for (var i = 0; i < candidates.length; i++) {
+                    var el = candidates[i];
+                    var href = el.getAttribute('href') || '';
+                    var onclick = el.getAttribute('onclick') || '';
+                    var dp = el.getAttribute('data-page') || '';
+                    var rel = (el.getAttribute('rel') || '').toLowerCase();
+                    var txt = (el.innerText || el.textContent || '').replace(/\s+/g, '');
+
+                    if (dp === String(target)) {
+                        if (href && href !== '#' && href.indexOf('javascript:') !== 0) {
+                            location.href = href;
+                        } else if (typeof el.click === 'function') {
+                            el.click();
+                        }
+                        window.scrollTo(0, 0);
+                        return 'CLICKED';
+                    }
+
+                    if (isNext && (rel === 'next' || txt === '다음' || txt === '다음페이지' || txt === '>' || txt === '›' || txt === '»')) {
+                        if (href && href !== '#' && href.indexOf('javascript:') !== 0) {
+                            location.href = href;
+                        } else if (typeof el.click === 'function') {
+                            el.click();
+                        }
+                        window.scrollTo(0, 0);
+                        return 'CLICKED';
+                    }
+
+                    if (isPrev && (rel === 'prev' || txt === '이전' || txt === '이전페이지' || txt === '<' || txt === '‹' || txt === '«')) {
+                        if (href && href !== '#' && href.indexOf('javascript:') !== 0) {
+                            location.href = href;
+                        } else if (typeof el.click === 'function') {
+                            el.click();
+                        }
+                        window.scrollTo(0, 0);
+                        return 'CLICKED';
+                    }
+
+                    if (txt === String(target) && (href.indexOf('page=') !== -1 || href.indexOf('p=') !== -1 || href.indexOf('paged=') !== -1 || onclick.length > 0)) {
+                        if (href && href !== '#' && href.indexOf('javascript:') !== 0) {
+                            location.href = href;
+                        } else if (typeof el.click === 'function') {
+                            el.click();
+                        }
+                        window.scrollTo(0, 0);
+                        return 'CLICKED';
+                    }
+                }
+
+                // 2. 기존 페이지네이션 링크에서 실제 쿼리 파라미터 이름(page / p / paged)을 추출해 URL 이동
+                var paramName = 'page';
+                for (var j = 0; j < candidates.length; j++) {
+                    var h = candidates[j].getAttribute('href') || '';
+                    var m = h.match(/[?&](page|p|paged)=\d+/);
+                    if (m && m[1]) {
+                        paramName = m[1];
+                        break;
+                    }
+                }
+
+                var u = new URL(location.href);
+                u.searchParams.set(paramName, String(target));
+                location.href = u.toString();
+                return 'URL_NAV';
+            })();
+        """.trimIndent()
+
+        wv.evaluateJavascript(js, null)
+    }
+
+    private fun updatePaginationBarVisibility(current: Int, total: Int) {
+        runOnUiThread {
+            currentPageNum = current.coerceAtLeast(1)
+            totalPageNum = total.coerceAtLeast(1)
+
+            if (isExpandedFullscreen || customView != null || playerControlBar.visibility == View.VISIBLE || totalPageNum <= 1) {
+                paginationBar.visibility = View.GONE
+                return@runOnUiThread
+            }
+
+            paginationBar.visibility = View.VISIBLE
+            btnPageIndicator.text = "$currentPageNum / $totalPageNum 페이지"
+            btnPrevPage.alpha = if (currentPageNum > 1) 1.0f else 0.45f
+            btnNextPage.alpha = if (currentPageNum < totalPageNum) 1.0f else 0.45f
+        }
+    }
+
     private fun setupPlayerControls() {
         btnVideoPlayPause.setOnClickListener {
             togglePlayPauseOnPlayer()
@@ -344,12 +507,16 @@ class MainActivity : AppCompatActivity() {
         runOnUiThread {
             if (isExpandedFullscreen || customView != null) {
                 playerControlBar.visibility = View.GONE
+                paginationBar.visibility = View.GONE
                 return@runOnUiThread
             }
             val wasGone = playerControlBar.visibility != View.VISIBLE
             playerControlBar.visibility = if (visible) View.VISIBLE else View.GONE
-            if (visible && wasGone && isTvDevice()) {
-                btnVideoPlayPause.requestFocus()
+            if (visible) {
+                paginationBar.visibility = View.GONE
+                if (wasGone && isTvDevice()) {
+                    btnVideoPlayPause.requestFocus()
+                }
             }
         }
     }
@@ -490,6 +657,7 @@ class MainActivity : AppCompatActivity() {
                 isExpandedFullscreen = true
                 topMenuBar.visibility = View.GONE
                 topSearchBar.visibility = View.GONE
+                paginationBar.visibility = View.GONE
                 playerControlBar.visibility = View.GONE
                 requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -625,15 +793,23 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // 검색창에서 아래 방향키: 플레이어 바 -> 페이지 이동 바 -> 웹뷰 첫 포스터 순서로 이동
         if (action == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
             val focused = currentFocus
-            if (playerControlBar.visibility == View.VISIBLE &&
-                (focused == etSearch || focused == btnClearSearch || focused == btnSearch)
-            ) {
-                btnVideoPlayPause.requestFocus()
+            if (focused == etSearch || focused == btnClearSearch || focused == btnSearch) {
+                if (playerControlBar.visibility == View.VISIBLE) {
+                    btnVideoPlayPause.requestFocus()
+                    return true
+                }
+                if (paginationBar.visibility == View.VISIBLE) {
+                    btnNextPage.requestFocus()
+                    return true
+                }
+                webView?.requestFocus()
+                focusFirstVisibleItemInWebView()
                 return true
             }
-            if (focused == etSearch || focused == btnClearSearch || focused == btnSearch ||
+            if (focused == btnPrevPage || focused == btnPageIndicator || focused == btnNextPage ||
                 focused == btnVideoPlayPause || focused == btnVideoFullscreen
             ) {
                 webView?.requestFocus()
@@ -665,7 +841,7 @@ class MainActivity : AppCompatActivity() {
     private fun focusFirstVisibleItemInWebView() {
         val js = """
             (function() {
-                var links = Array.from(document.querySelectorAll('a[href], button'));
+                var links = Array.from(document.querySelectorAll('a[href], button, [tabindex="0"]'));
                 var target = links.find(function(el) {
                     if (el.dataset && el.dataset.tvzoaHidden === '1') return false;
                     var r = el.getBoundingClientRect();
@@ -830,12 +1006,17 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun onPaginationStateChanged(current: Int, total: Int) {
+            updatePaginationBarVisibility(current, total)
+        }
+
+        @JavascriptInterface
         fun onWebViewTopReached() {
             runOnUiThread {
-                if (playerControlBar.visibility == View.VISIBLE) {
-                    btnVideoPlayPause.requestFocus()
-                } else {
-                    etSearch.requestFocus()
+                when {
+                    playerControlBar.visibility == View.VISIBLE -> btnVideoPlayPause.requestFocus()
+                    paginationBar.visibility == View.VISIBLE -> btnNextPage.requestFocus()
+                    else -> etSearch.requestFocus()
                 }
             }
         }
@@ -846,12 +1027,10 @@ class MainActivity : AppCompatActivity() {
         val path = uri.path?.lowercase() ?: ""
         val full = uri.toString().lowercase()
 
-        // 본편 영상 스트리밍과 작품 썸네일 포스터는 절대 차단하지 않음
         if (path.endsWith(".m3u8") || path.endsWith(".ts") || path.endsWith(".key") || path.endsWith(".vtt")) {
             return false
         }
 
-        // 애니메이션 GIF 배너는 네트워크 단계에서 즉시 차단
         if (path.endsWith(".gif")) {
             return true
         }
@@ -951,12 +1130,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 val isPlayUrl = (url ?: "").contains("play.php")
                 updatePlayerBarVisibility(isPlayUrl)
+                updatePaginationBarVisibility(1, 1)
                 topProgressBar.progress = 20
                 topProgressBar.visibility = View.VISIBLE
                 injectCleanerAndAdSkipper(view)
             }
 
-            // HTML 파싱 중 첫 서브 리소스 로드 순간 즉시 CSS를 주입해 첫 프레임 광고 노출 차단
             override fun onLoadResource(view: WebView?, url: String?) {
                 super.onLoadResource(view, url)
                 if (resourceInjectCount < 5) {
@@ -1044,7 +1223,7 @@ class MainActivity : AppCompatActivity() {
                             position: relative !important;
                             z-index: 9999 !important;
                         }
-                        /* 순수 CSS 단계에서 비콘텐츠(play.php/detail.php 외) 배너 이미지·공지·상하단 바를 첫 프레임부터 차단 */
+                        /* 비콘텐츠 배너·공지·상하단 앱 메뉴만 숨기고, 페이지네이션(<nav>/paging)은 보존 */
                         a:not([href*="play.php"]):not([href*="detail.php"]) img,
                         div:has(> a:not([href*="play.php"]):not([href*="detail.php"]) > img),
                         p:has(> a:not([href*="play.php"]):not([href*="detail.php"]) > img),
@@ -1052,8 +1231,7 @@ class MainActivity : AppCompatActivity() {
                         div:has(> a[href*="jusozoa"]),
                         div:has(> form input[placeholder*="검색"]),
                         header, .header, #header,
-                        nav, .nav, .navbar,
-                        footer, .footer, #footer,
+                        .navbar,
                         .bottom-nav, .bottom_nav, .bottom-bar, .bottom_bar, .tab-bar, .mobile-nav,
                         .notice, .top-notice, .alert-bar, marquee,
                         a[target="_blank"],
@@ -1164,7 +1342,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     var currentHost = location.hostname;
-                    var anchors = document.querySelectorAll('a[href]');
+                    var anchors = document.querySelectorAll('a');
                     for (var m = 0; m < anchors.length; m++) {
                         var link = anchors[m];
                         if (link.dataset.tvzoaHidden === '1') continue;
@@ -1179,15 +1357,27 @@ class MainActivity : AppCompatActivity() {
                                 hideElementAndEmptyParent(link);
                                 continue;
                             }
-                            var u = new URL(link.href, location.origin);
-                            if (u.hostname && u.hostname !== currentHost && !u.hostname.endsWith('.' + currentHost)) {
-                                hideElementAndEmptyParent(link);
-                            } else {
-                                if (!link.hasAttribute('tabindex')) {
-                                    link.setAttribute('tabindex', '0');
+                            if (rawHref && rawHref !== '#' && rawHref.indexOf('javascript:') !== 0) {
+                                var u = new URL(link.href, location.origin);
+                                if (u.hostname && u.hostname !== currentHost && !u.hostname.endsWith('.' + currentHost)) {
+                                    hideElementAndEmptyParent(link);
+                                    continue;
                                 }
                             }
+                            // href 없는 페이지 이동 버튼·링크도 리모컨 방향키로 선택 가능하도록 tabindex 보장
+                            if (!link.hasAttribute('tabindex')) {
+                                link.setAttribute('tabindex', '0');
+                            }
                         } catch (e) {}
+                    }
+
+                    var buttons = document.querySelectorAll('button, [onclick], [data-page]');
+                    for (var bIdx = 0; bIdx < buttons.length; bIdx++) {
+                        var btn = buttons[bIdx];
+                        if (btn.dataset.tvzoaHidden === '1') continue;
+                        if (!btn.hasAttribute('tabindex')) {
+                            btn.setAttribute('tabindex', '0');
+                        }
                     }
 
                     var imgs = document.querySelectorAll('img');
@@ -1207,6 +1397,19 @@ class MainActivity : AppCompatActivity() {
                             var wrapA = img.closest('a');
                             hideElementAndEmptyParent(wrapA || img);
                         }
+                    }
+
+                    // 페이지 번호(예: 1/49 page) 감지 후 상단 페이지 이동 바 업데이트
+                    var curPage = 1;
+                    var totPage = 1;
+                    var bodyText = document.body.innerText || '';
+                    var pageMatch = bodyText.match(/(\d+)\s*\/\s*(\d+)\s*page/i);
+                    if (pageMatch) {
+                        curPage = parseInt(pageMatch[1], 10) || 1;
+                        totPage = parseInt(pageMatch[2], 10) || 1;
+                    }
+                    if (window.AndroidBridge && window.AndroidBridge.onPaginationStateChanged) {
+                        window.AndroidBridge.onPaginationStateChanged(curPage, totPage);
                     }
 
                     var hasPlayer = location.href.indexOf('play.php') !== -1 || document.querySelector('video') !== null;
@@ -1296,7 +1499,6 @@ class MainActivity : AppCompatActivity() {
                 if (!window.__tvzoaHooksInstalled && document.documentElement) {
                     window.__tvzoaHooksInstalled = true;
 
-                    // 뒤로 가기(bfcache)로 페이지가 복원될 때 즉시 재정리
                     window.addEventListener('pageshow', function() {
                         cleanPageFast();
                     });
