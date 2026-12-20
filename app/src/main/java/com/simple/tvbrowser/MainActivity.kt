@@ -81,6 +81,14 @@ class MainActivity : AppCompatActivity() {
     private var selectedMenu: Button? = null
     private var playbackHud: TextView? = null
     private val hideHud = Runnable { playbackHud?.visibility = View.GONE }
+    private var seekHud: LinearLayout? = null
+    private var seekHudTime: TextView? = null
+    private var seekHudBar: ProgressBar? = null
+    private val hideSeekHud = Runnable { seekHud?.visibility = View.GONE }
+    private val seekHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private var tvSeekGeneration = 0
+    private var tvSeekKey = 0
+    private val commitSeekTimeout = Runnable { commitTvSeek() }
     private var speedDialogOpen = false
     private var lastMediaActionAt = 0L
     private var currentMainPageIsPlayer = false
@@ -96,17 +104,35 @@ class MainActivity : AppCompatActivity() {
     private var phoneRestoreGeneration = 0
     private var tvHistoryMenu: Button? = null
     private var tvSettingsMenu: Button? = null
-    private var tvClock: TextView? = null
+    private var tvClock: LinearLayout? = null
+    private var clockTime: TextView? = null
+    private var clockDate: TextView? = null
     private var pendingPosterFocus = false
     private var posterFocusGeneration = 0
+    private var pageGeneration = 0L
+    private var listReadyGeneration = -1L
+    private var listGate: View? = null
+    private var listGateTimeout: Runnable? = null
     private var pendingHistoryEpisode: String? = null
     private var pendingHistoryPage: String? = null
     private val clockHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val clockTick = object : Runnable {
         override fun run() {
-            tvClock?.text = java.text.SimpleDateFormat("MM월 dd일 (EEE)\nHH:mm", java.util.Locale.KOREAN)
-                .format(java.util.Date())
-            if (foregroundActive && tvClock != null && (!isTabletDevice || tabletSide)) clockHandler.postDelayed(this, 15000L)
+            val prefs = getSharedPreferences("tv_browser_prefs", MODE_PRIVATE)
+            val showTime = prefs.getBoolean("show_time", true)
+            val showDate = prefs.getBoolean("show_date", true)
+            val now = java.util.Date()
+            clockTime?.apply {
+                visibility = if (showTime) View.VISIBLE else View.GONE
+                if (showTime) text = java.text.SimpleDateFormat("HH:mm", java.util.Locale.KOREAN).format(now)
+            }
+            clockDate?.apply {
+                visibility = if (showDate) View.VISIBLE else View.GONE
+                if (showDate) text = java.text.SimpleDateFormat("M월 d일 (E)", java.util.Locale.KOREAN).format(now)
+            }
+            tvClock?.visibility = if (showTime || showDate) View.VISIBLE else View.GONE
+            if (foregroundActive && tvClock != null && (showTime || showDate) && (!isTabletDevice || tabletSide))
+                clockHandler.postDelayed(this, 60000L - System.currentTimeMillis() % 60000L)
         }
     }
 
@@ -122,8 +148,62 @@ class MainActivity : AppCompatActivity() {
     override fun onPause() {
         foregroundActive = false
         clockHandler.removeCallbacks(clockTick)
+        cancelTvSeek()
+        hidePlaybackHud()
         updateScreenAwake()
         super.onPause()
+    }
+
+    private fun createSidebarClock(): LinearLayout = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER
+        isFocusable = false
+        setPadding(0, dp(4), 0, dp(8))
+        clockTime = TextView(this@MainActivity).apply {
+            textSize = 28f
+            setTextColor(Color.parseColor("#FFD54F"))
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            isFocusable = false
+            maxLines = 1
+            if (android.os.Build.VERSION.SDK_INT >= 26)
+                setAutoSizeTextTypeUniformWithConfiguration(18, 28, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+            else if (isTabletDevice) textSize = 22f
+        }
+        clockDate = TextView(this@MainActivity).apply {
+            textSize = 14f
+            setTextColor(Color.parseColor("#E0E0E0"))
+            gravity = Gravity.CENTER
+            isFocusable = false
+            maxLines = 1
+            if (android.os.Build.VERSION.SDK_INT >= 26)
+                setAutoSizeTextTypeUniformWithConfiguration(10, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+            else if (isTabletDevice) textSize = 12f
+        }
+        addView(clockTime, LinearLayout.LayoutParams(-1, dp(38)))
+        addView(clockDate, LinearLayout.LayoutParams(-1, dp(23)))
+        tvClock = this
+    }
+
+    private fun showClockSettings() {
+        val prefs = getSharedPreferences("tv_browser_prefs", MODE_PRIVATE)
+        val keys = arrayOf("show_time", "show_date")
+        AlertDialog.Builder(this).setTitle("날짜 및 시간")
+            .setMultiChoiceItems(arrayOf("시간 표시", "날짜 표시"),
+                BooleanArray(2) { prefs.getBoolean(keys[it], true) }) { _, index, checked ->
+                prefs.edit().putBoolean(keys[index], checked).apply()
+                clockHandler.removeCallbacks(clockTick)
+                clockTick.run()
+            }
+            .setPositiveButton("닫기", null).show()
+    }
+
+    override fun onDestroy() {
+        cancelTvSeek()
+        hidePlaybackHud()
+        clockHandler.removeCallbacks(clockTick)
+        endListGate(pageGeneration)
+        super.onDestroy()
     }
 
     private fun updateScreenAwake() {
@@ -257,7 +337,7 @@ class MainActivity : AppCompatActivity() {
             minimumHeight = 0
             setPadding(dp(12), 0, dp(12), 0)
             background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#333333"))
-            setOnClickListener { showPhoneWatchHistory() }
+            setOnClickListener { showWatchHistory() }
         }
         row.addView(history, LinearLayout.LayoutParams(-2, dp(40)))
         if (isTabletDevice) {
@@ -302,14 +382,7 @@ class MainActivity : AppCompatActivity() {
             layoutParams = LinearLayout.LayoutParams(tabletRailWidth(), -1)
         }
         tabletRail = rail
-        val clock = TextView(this).apply {
-            textSize = 15f
-            setTextColor(Color.parseColor("#E0E0E0"))
-            gravity = Gravity.CENTER
-            setPadding(0, dp(4), 0, dp(8))
-        }
-        tvClock = clock
-        rail.addView(clock, LinearLayout.LayoutParams(-1, -2))
+        rail.addView(createSidebarClock(), LinearLayout.LayoutParams(-1, -2))
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
@@ -352,7 +425,7 @@ class MainActivity : AppCompatActivity() {
             tabletMenuButtons[original] = duplicate
             body.addView(duplicate)
         }
-        rail.addView(item("시청기록") { showPhoneWatchHistory() })
+        rail.addView(item("시청기록") { showWatchHistory() })
         rail.addView(item("설정") { showTabletSettings() })
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -518,15 +591,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         tvSearchMenu = searchMenu
-        val clock = TextView(this).apply {
-            textSize = 15f
-            setTextColor(Color.parseColor("#E0E0E0"))
-            gravity = Gravity.CENTER
-            isFocusable = false
-            setPadding(0, dp(4), 0, dp(8))
-        }
-        tvClock = clock
-        topMenuBar.addView(clock, LinearLayout.LayoutParams(-1, -2))
+        topMenuBar.addView(createSidebarClock(), LinearLayout.LayoutParams(-1, -2))
         val railBody = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
@@ -584,13 +649,16 @@ class MainActivity : AppCompatActivity() {
 
     private fun focusFullscreenControl() {
         if (playerControlBar.visibility != View.VISIBLE || isExpandedFullscreen || customView != null) return
-        webView?.evaluateJavascript("if(document.activeElement && document.activeElement.blur) document.activeElement.blur(); window.scrollTo(0,0);", null)
-        webView?.clearFocus()
-        webView?.scrollTo(0, 0)
-        btnVideoFullscreen.requestFocus()
-        btnVideoFullscreen.post {
-            if (playerControlBar.visibility == View.VISIBLE && !isExpandedFullscreen && currentFocus == null)
-                btnVideoFullscreen.requestFocus()
+        val wv = webView
+        // 먼저 native 포커스를 확보한다. DOM 포커스를 먼저 지우면 리모컨 커서가 사라질 수 있다.
+        if (btnVideoFullscreen.requestFocus()) {
+            wv?.scrollTo(0, 0)
+            wv?.evaluateJavascript("window.scrollTo(0,0);", null)
+        } else {
+            btnVideoFullscreen.post {
+                if (playerControlBar.visibility == View.VISIBLE && !isExpandedFullscreen && customView == null &&
+                    (currentFocus == null || currentFocus === wv)) btnVideoFullscreen.requestFocus()
+            }
         }
     }
 
@@ -625,7 +693,8 @@ class MainActivity : AppCompatActivity() {
         return listOf(
             line(FullscreenAction.SEEK_BACK, FullscreenAction.TOGGLE, FullscreenAction.SEEK_FORWARD),
             line(FullscreenAction.GUIDE, FullscreenAction.SPEED, FullscreenAction.EXIT)
-        ).joinToString("\n")
+        ).let { if (isTvDevice() || (isTabletDevice && tabletSide)) it + "◀▶ 길게 누르기: 빠른 탐색" else it }
+            .joinToString("\n")
     }
 
     private fun showFullscreenEntryGuide() {
@@ -644,6 +713,8 @@ class MainActivity : AppCompatActivity() {
         val fullscreen = isExpandedFullscreen || customView != null
         if (guideOnly && !fullscreen) return
         if (!guideOnly && message == null) return
+        seekHandler.removeCallbacks(hideSeekHud)
+        seekHud?.visibility = View.GONE
         val hud = playbackHud ?: TextView(this).apply {
             visibility = View.GONE
             setTextColor(Color.WHITE)
@@ -676,6 +747,122 @@ class MainActivity : AppCompatActivity() {
     private fun hidePlaybackHud() {
         playbackHud?.removeCallbacks(hideHud)
         playbackHud?.visibility = View.GONE
+        seekHandler.removeCallbacks(hideSeekHud)
+        seekHud?.visibility = View.GONE
+    }
+
+    private fun playbackTime(seconds: Double): String {
+        val n = seconds.toLong().coerceAtLeast(0)
+        return if (n >= 3600) String.format(java.util.Locale.US, "%d:%02d:%02d", n/3600, n/60%60, n%60)
+        else String.format(java.util.Locale.US, "%02d:%02d", n/60, n%60)
+    }
+
+    private fun showSeekHud(reply: String, generation: Int) {
+        if (generation != tvSeekGeneration || (!isExpandedFullscreen && customView == null) || speedDialogOpen || !foregroundActive) return
+        val values = reply.split("|")
+        val at = values.getOrNull(0)?.toDoubleOrNull()
+        val duration = values.getOrNull(1)?.toDoubleOrNull()
+        if (at == null || duration == null || !at.isFinite() || !duration.isFinite() || duration <= 0) {
+            showPlaybackHud("이 플레이어에서 탐색할 수 없습니다.")
+            return
+        }
+        val root = findViewById<ViewGroup>(android.R.id.content) as? FrameLayout ?: return
+        playbackHud?.removeCallbacks(hideHud)
+        playbackHud?.visibility = View.GONE
+        val hud = seekHud ?: LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E61A1A1A"))
+                cornerRadius = dp(10).toFloat()
+            }
+            isFocusable = false
+            isClickable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            seekHudTime = TextView(this@MainActivity).apply {
+                gravity = Gravity.CENTER
+                textSize = 20f
+                setTextColor(Color.WHITE)
+            }
+            addView(seekHudTime, LinearLayout.LayoutParams(-1, -2))
+            seekHudBar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 10000
+                progressTintList = ColorStateList.valueOf(Color.parseColor("#FFD54F"))
+                progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#666666"))
+                isFocusable = false
+            }
+            addView(seekHudBar, LinearLayout.LayoutParams(-1, dp(12)).apply { topMargin = dp(6); bottomMargin = dp(6) })
+            addView(TextView(this@MainActivity).apply {
+                text = "◀▶ 탐색  ·  OK 재생/정지  ·  ▼ 배속"
+                textSize = 14f
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#DDDDDD"))
+            }, LinearLayout.LayoutParams(-1, -2))
+            root.addView(this, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                leftMargin = dp(36); rightMargin = dp(36); bottomMargin = dp(24)
+            })
+            seekHud = this
+        }
+        seekHudTime?.text = playbackTime(at) + "  /  " + playbackTime(duration) +
+            if (tvSeekKey != 0) "    이동 위치" else ""
+        seekHudBar?.progress = (at.coerceIn(0.0, duration) / duration * 10000).toInt()
+        seekHandler.removeCallbacks(hideSeekHud)
+        hud.visibility = View.VISIBLE
+        hud.bringToFront()
+        seekHandler.postDelayed(hideSeekHud, 3800L)
+    }
+
+    // TV의 연속 탐색은 목표만 갱신한다. 키를 놓을 때 한 번 실제 seek를 실행한다.
+    private fun previewTvSeek(key: Int, delta: Int, newGesture: Boolean) {
+        if (newGesture || tvSeekKey != key) {
+            if (tvSeekKey != 0) commitTvSeek()
+            tvSeekGeneration++
+            tvSeekKey = key
+        }
+        val generation = tvSeekGeneration
+        val command = """
+            var state=window.__tvzoaSeek;
+            if (!isFinite(v.duration) || v.duration<=0 || !v.seekable || !v.seekable.length) return 'UNAVAILABLE';
+            if(!state || state.id!==$generation || state.v!==v) state={id:$generation,v:v,target:v.currentTime};
+            var wanted=Math.max(0,Math.min(v.duration,state.target+$delta)), best=null, dist=Infinity;
+            for(var i=0;i<v.seekable.length;i++){
+                var t=Math.max(v.seekable.start(i),Math.min(v.seekable.end(i),wanted));
+                if(Math.abs(t-wanted)<dist){best=t;dist=Math.abs(t-wanted);}
+            }
+            if(best===null) return 'UNAVAILABLE';
+            state.target=best;window.__tvzoaSeek=state;
+            return String(best)+'|'+String(v.duration);
+        """.trimIndent()
+        videoCommand(command) { reply -> showSeekHud(reply, generation) }
+    }
+
+    private fun commitTvSeek() {
+        seekHandler.removeCallbacks(commitSeekTimeout)
+        if (tvSeekKey == 0) return
+        tvSeekKey = 0
+        val generation = tvSeekGeneration
+        val command = """
+            var state=window.__tvzoaSeek;
+            if(!state || state.id!==$generation || state.v!==v) return 'UNAVAILABLE';
+            window.__tvzoaSeek=null;
+            if(!isFinite(v.duration) || v.duration<=0 || !v.seekable || !v.seekable.length) return 'UNAVAILABLE';
+            var wanted=Math.max(0,Math.min(v.duration,state.target)), best=null, dist=Infinity;
+            for(var i=0;i<v.seekable.length;i++){
+                var t=Math.max(v.seekable.start(i),Math.min(v.seekable.end(i),wanted));
+                if(Math.abs(t-wanted)<dist){best=t;dist=Math.abs(t-wanted);}
+            }
+            if(best===null) return 'UNAVAILABLE';
+            v.currentTime=best;
+            return String(best)+'|'+String(v.duration);
+        """.trimIndent()
+        videoCommand(command) { reply -> showSeekHud(reply, generation) }
+    }
+
+    private fun cancelTvSeek() {
+        seekHandler.removeCallbacks(commitSeekTimeout)
+        tvSeekKey = 0
+        tvSeekGeneration++
     }
 
     private fun createFocusDrawable(normalBgColor: Int, focusedBgColor: Int, radiusDp: Float = 6f): StateListDrawable {
@@ -867,16 +1054,84 @@ class MainActivity : AppCompatActivity() {
         } else loadSitePage(url)
     }
 
-    private fun focusCategoryPoster(generation: Int, attempt: Int = 0) {
-        val wv = webView ?: return
-        if (!pendingPosterFocus || generation != posterFocusGeneration || currentMainPageIsPlayer) return
-        wv.requestFocus()
+    private fun focusCategoryPoster(generation: Int, attempt: Int = 0, onFinished: (() -> Unit)? = null) {
+        val wv = webView ?: run { onFinished?.invoke(); return }
+        if (!pendingPosterFocus || generation != posterFocusGeneration || currentMainPageIsPlayer) {
+            onFinished?.invoke()
+            return
+        }
+        if (attempt == 0) wv.requestFocus()
         focusFirstVisibleItemInWebView(true) { ok ->
-            if (generation != posterFocusGeneration || !pendingPosterFocus) return@focusFirstVisibleItemInWebView
-            if (ok || attempt >= 10) {
+            if (generation != posterFocusGeneration || !pendingPosterFocus) {
+                onFinished?.invoke()
+                return@focusFirstVisibleItemInWebView
+            }
+            if (ok || attempt >= 3) {
                 pendingPosterFocus = false
-                if (!ok) focusSidebar()
-            } else wv.postDelayed({ focusCategoryPoster(generation, attempt + 1) }, 200L)
+                if (!ok) {
+                    if (tvSearchOpen && topSearchBar.visibility == View.VISIBLE) etSearch.requestFocus()
+                    else focusSidebar()
+                }
+                onFinished?.invoke()
+            } else wv.postDelayed({ focusCategoryPoster(generation, attempt + 1, onFinished) }, 150L)
+        }
+    }
+
+    // 화면을 재로딩하지 않고, TV/태블릿 왼쪽 목록의 첫 정리 프레임만 원본 화면 위에서 가린다.
+    // WebView 자체는 계속 표시/로딩되므로 이미지를 기다리거나 캐시를 변경하지 않는다.
+    private fun beginListGate(generation: Long) {
+        val gate = listGate ?: View(this).apply {
+            setBackgroundColor(Color.parseColor("#121212"))
+            isFocusable = false
+            isClickable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            webViewContainer.addView(this, FrameLayout.LayoutParams(-1, -1))
+            listGate = this
+        }
+        gate.visibility = View.VISIBLE
+        gate.bringToFront()
+        topProgressBar.bringToFront()
+        listGateTimeout?.let { gate.removeCallbacks(it) }
+        val timeout = Runnable { endListGate(generation) }
+        listGateTimeout = timeout
+        gate.postDelayed(timeout, 6000L)
+    }
+
+    private fun endListGate(generation: Long) {
+        if (generation != pageGeneration) return
+        val gate = listGate ?: return
+        listGateTimeout?.let { gate.removeCallbacks(it) }
+        listGateTimeout = null
+        gate.visibility = View.GONE
+    }
+
+    private fun revealCleanList(wv: WebView, generation: Long) {
+        if (generation != pageGeneration || listGate?.visibility != View.VISIBLE) return
+        // 최종 CSS/포커스를 반영한 다음 compositor 프레임에서 원본 화면 가림을 해제한다.
+        try {
+            wv.postVisualStateCallback(generation, object : WebView.VisualStateCallback() {
+                override fun onComplete(requestId: Long) {
+                    if (requestId == pageGeneration) endListGate(requestId)
+                }
+            })
+        } catch (_: Exception) { endListGate(generation) }
+    }
+
+    private fun cleanVisiblePage(view: WebView?, url: String?) {
+        val wv = view ?: return
+        val generation = pageGeneration
+        val sideList = !currentMainPageIsPlayer && (isTvDevice() || (isTabletDevice && tabletSide))
+        if (!sideList) {
+            injectCleanerAndAdSkipper(wv)
+            return
+        }
+        if (url != currentMainUrl || listReadyGeneration == generation) return
+        injectCleanerAndAdSkipper(wv) { ready ->
+            if (!ready || generation != pageGeneration || url != currentMainUrl || listReadyGeneration == generation) return@injectCleanerAndAdSkipper
+            listReadyGeneration = generation
+            if (isTvDevice() && pendingPosterFocus)
+                focusCategoryPoster(posterFocusGeneration, onFinished = { revealCleanList(wv, generation) })
+            else revealCleanList(wv, generation)
         }
     }
 
@@ -1243,6 +1498,7 @@ class MainActivity : AppCompatActivity() {
         """.trimIndent()
 
         isExpandedFullscreen = false
+        cancelTvSeek()
         hidePlaybackHud()
         topMenuBar.visibility = View.GONE
         topSearchBar.visibility = View.GONE
@@ -1263,6 +1519,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun exitNativeCustomView(restorePosition: Boolean = true) {
         if (customView == null) return
+        cancelTvSeek()
         hidePlaybackHud()
         fullscreenContainer.removeView(customView)
         fullscreenContainer.visibility = View.GONE
@@ -1390,6 +1647,20 @@ class MainActivity : AppCompatActivity() {
             return true
         }
         if (action != null) {
+            if ((isTvDevice() || (isTabletDevice && tabletSide)) &&
+                (action == FullscreenAction.SEEK_BACK || action == FullscreenAction.SEEK_FORWARD)) {
+                if (down) {
+                    if (event.repeatCount == 0) previewTvSeek(key, action.seconds, true)
+                    else if (tvSeekKey != key || event.repeatCount % 3 == 0)
+                        previewTvSeek(key, action.seconds * 3, tvSeekKey != key)
+                    seekHandler.removeCallbacks(commitSeekTimeout)
+                    seekHandler.postDelayed(commitSeekTimeout, 520L)
+                } else if (event.action == KeyEvent.ACTION_UP && tvSeekKey == key) {
+                    if (event.isCanceled) cancelTvSeek() else commitTvSeek()
+                }
+                return true
+            }
+            if (down && event.repeatCount == 0 && tvSeekKey != 0) commitTvSeek()
             if (down && event.repeatCount == 0) when (action) {
                 FullscreenAction.TOGGLE -> togglePlayPauseOnPlayer()
                 FullscreenAction.SEEK_BACK, FullscreenAction.SEEK_FORWARD -> seekVideo(action.seconds)
@@ -1401,6 +1672,11 @@ class MainActivity : AppCompatActivity() {
         }
         if (isTvDevice() && down) {
             val focused = currentFocus
+            if ((focused === btnVideoFullscreen || focused === btnVideoPlayPause) &&
+                key == KeyEvent.KEYCODE_DPAD_UP && playerControlBar.visibility == View.VISIBLE) {
+                btnVideoFullscreen.requestFocus()
+                return true
+            }
             val rail: List<View?> = listOf(tvSearchMenu, btnMenuAll, btnMenuMovie, btnMenuDrama, btnMenuEnt, btnMenuDoc, tvHistoryMenu, tvSettingsMenu)
             if (focused in rail && key in listOf(KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN)) {
                 pendingPosterFocus = false
@@ -1413,7 +1689,7 @@ class MainActivity : AppCompatActivity() {
             }
             if (focused in listOf<View?>(etSearch, btnClearSearch, btnSearch, btnVideoPlayPause, btnVideoFullscreen) && key == KeyEvent.KEYCODE_DPAD_DOWN) {
                 webView?.requestFocus()
-                focusFirstVisibleItemInWebView()
+                focusFirstVisibleItemInWebView(preferFilter = focused in listOf(etSearch, btnClearSearch, btnSearch))
                 return true
             }
             if (focused == etSearch && key == KeyEvent.KEYCODE_DPAD_LEFT &&
@@ -1432,7 +1708,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun focusFirstVisibleItemInWebView(fromTop: Boolean = false, onResult: ((Boolean) -> Unit)? = null) {
+    private fun focusFirstVisibleItemInWebView(fromTop: Boolean = false, preferFilter: Boolean = false, onResult: ((Boolean) -> Unit)? = null) {
         val js = """
             (function() {
                 function visible(el) {
@@ -1444,11 +1720,12 @@ class MainActivity : AppCompatActivity() {
                 var selector = location.pathname.indexOf('play.php') !== -1
                     ? '.mac-ep-btn.active, .mac-ep-btn' : 'a.card-img-wrap[href*="play.php"]';
                 var items = Array.from(document.querySelectorAll(selector)).filter(visible);
-                var target = items.find(function(el){return el.classList.contains('active');}) || items[0];
-                if (!target) target = Array.from(document.querySelectorAll('main a[href*="play.php"], main [data-page]')).find(visible);
+                var filter = $preferFilter && Array.from(document.querySelectorAll('form.filter-bar select, form.filter-bar button')).find(visible);
+                var target = filter || items.find(function(el){return el.classList.contains('active');}) || items[0];
+                if (!target && !$fromTop) target = Array.from(document.querySelectorAll('main a[href*="play.php"], main [data-page]')).find(visible);
                 if (target) {
                     target.setAttribute('tabindex','0');
-                    target.focus({preventScroll:true});
+                    if (document.activeElement !== target) target.focus({preventScroll:true});
                     if (target.closest('.mac-ep-btn')) {
                         var panel=target.closest('.mac-info-box');
                         if (panel) {
@@ -1673,55 +1950,93 @@ class MainActivity : AppCompatActivity() {
         webView?.loadUrl(uri.toString())
     }
 
-    private fun showPhoneWatchHistory() {
+    private fun showWatchHistory(focusIndex: Int = 0) {
         val entries = watchHistory()
+        val tv = isTvDevice() || (isTabletDevice && tabletSide)
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(6), dp(12), dp(6))
         }
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = android.widget.ScrollView(this).apply { addView(list) }
+        val scroll = android.widget.ScrollView(this).apply {
+            isFillViewport = false
+            isFocusable = false
+            addView(list)
+        }
         body.addView(scroll, LinearLayout.LayoutParams(-1,
-            if (entries.length() > 4) (resources.displayMetrics.heightPixels * 0.5f).toInt() else -2))
+            if (entries.length() > 3) (resources.displayMetrics.heightPixels * 0.52f).toInt() else -2))
         val dialog = AlertDialog.Builder(this)
             .setTitle("시청기록 (" + entries.length() + "/10)")
             .setView(body).setNegativeButton("닫기", null)
             .setPositiveButton("전체 삭제") { _, _ ->
                 AlertDialog.Builder(this).setTitle("전체 기록을 삭제하시겠습니까?")
-                    .setNegativeButton("취소") { _, _ -> showPhoneWatchHistory() }
+                    .setNegativeButton("취소") { _, _ -> showWatchHistory(focusIndex) }
                     .setPositiveButton("삭제") { _, _ ->
-                        saveWatchHistory(org.json.JSONArray()); showPhoneWatchHistory()
+                        saveWatchHistory(org.json.JSONArray()); showWatchHistory()
                     }.show()
             }.create()
         val format = java.text.SimpleDateFormat("MM/dd HH:mm", java.util.Locale.KOREAN)
+        val titles = mutableListOf<View>()
+        val deletes = mutableListOf<View>()
         if (entries.length() == 0) list.addView(TextView(this).apply {
             text = "시청 기록이 없습니다."
+            setTextColor(Color.parseColor("#E0E0E0"))
             setPadding(dp(8), dp(16), dp(8), dp(16))
         })
         for (i in 0 until entries.length()) {
             val item = entries.optJSONObject(i) ?: continue
-            val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
             val title = item.optString("title")
             val ep = item.optString("episode")
-            val label = if (ep.isBlank() || title.contains(ep)) title else "$title · $ep"
-            val main = TextView(this).apply {
-                text = label + "\n" + format.format(java.util.Date(item.optLong("watchedAt")))
-                textSize = 15f
-                minHeight = dp(60)
+            val row = LinearLayout(this).apply {
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(8), dp(5), dp(8), dp(5))
+                setPadding(dp(5), dp(4), dp(5), dp(4))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#292929"))
+                    setStroke(dp(1), Color.parseColor("#626262"))
+                    cornerRadius = dp(8).toFloat()
+                }
+            }
+            val main = LinearLayout(this).apply {
+                id = View.generateViewId()
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(if (tv) 80 else 70)
+                setPadding(dp(10), dp(8), dp(8), dp(8))
                 isClickable = true
                 isFocusable = true
+                descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#3B382C"))
                 setOnClickListener { dialog.dismiss(); openWatchEntry(item) }
+                addView(TextView(this@MainActivity).apply {
+                    text = title
+                    textSize = if (tv) 19f else 16f
+                    typeface = Typeface.DEFAULT_BOLD
+                    setTextColor(Color.WHITE)
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                if (ep.isNotBlank() && !title.contains(ep)) addView(TextView(this@MainActivity).apply {
+                    text = ep
+                    textSize = if (tv) 16f else 14f
+                    setTextColor(Color.parseColor("#E0E0E0"))
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = format.format(java.util.Date(item.optLong("watchedAt")))
+                    textSize = if (tv) 14f else 12f
+                    setTextColor(Color.parseColor("#BDBDBD"))
+                })
             }
             val delete = Button(this).apply {
+                id = View.generateViewId()
                 text = "삭제"
-                textSize = 13f
+                textSize = if (tv) 16f else 13f
+                setTextColor(Color.WHITE)
+                background = createFocusDrawable(Color.parseColor("#454545"), Color.parseColor("#665537"))
                 setOnClickListener {
                     dialog.dismiss()
                     AlertDialog.Builder(this@MainActivity).setTitle("시청기록 삭제")
                         .setMessage(title + " 기록을 삭제하시겠습니까?")
-                        .setNegativeButton("취소") { _, _ -> showPhoneWatchHistory() }
+                        .setNegativeButton("취소") { _, _ -> showWatchHistory(i) }
                         .setPositiveButton("삭제") { _, _ ->
                             val updated = org.json.JSONArray()
                             val current = watchHistory()
@@ -1730,54 +2045,41 @@ class MainActivity : AppCompatActivity() {
                                 if (old.optString("page") != item.optString("page")) updated.put(old)
                             }
                             saveWatchHistory(updated)
-                            showPhoneWatchHistory()
+                            showWatchHistory(i)
                         }.show()
                 }
             }
+            main.nextFocusRightId = delete.id
+            delete.nextFocusLeftId = main.id
+            titles.add(main)
+            deletes.add(delete)
             row.addView(main, LinearLayout.LayoutParams(0, -2, 1f))
-            row.addView(delete, LinearLayout.LayoutParams(-2, -2))
-            list.addView(row, LinearLayout.LayoutParams(-1, -2))
+            row.addView(delete, LinearLayout.LayoutParams(dp(if (tv) 100 else 72), dp(if (tv) 52 else 44)))
+            list.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(7) })
         }
         dialog.show()
-        dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE).isEnabled = entries.length() > 0
-    }
-
-    private fun showWatchHistory(deleteMode: Boolean = false) {
-        val rows = watchHistory()
-        if (rows.length() == 0) {
-            AlertDialog.Builder(this).setTitle("시청기록").setMessage("시청 기록이 없습니다.")
-                .setPositiveButton("확인", null).show()
-            return
-        }
-        val format = java.text.SimpleDateFormat("MM/dd HH:mm", java.util.Locale.KOREAN)
-        val labels = Array(rows.length()) { i ->
-            val row = rows.optJSONObject(i) ?: JSONObject()
-            val title = row.optString("title")
-            val ep = row.optString("episode")
-            val label = if (ep.isBlank() || title.contains(ep)) title else "$title · $ep"
-            label + "  (" + format.format(java.util.Date(row.optLong("watchedAt"))) + ")"
-        }
-        val builder = AlertDialog.Builder(this)
-            .setTitle(if (deleteMode) "삭제할 시청 기록 선택" else "시청기록")
-            .setItems(labels) { _, i ->
-                if (deleteMode) {
-                    val next = org.json.JSONArray()
-                    for (j in 0 until rows.length()) if (i != j) next.put(rows.optJSONObject(j))
-                    saveWatchHistory(next)
-                    showWatchHistory(true)
-                } else {
-                    val row = rows.optJSONObject(i) ?: return@setItems
-                    openWatchEntry(row)
-                }
+        val clear = dialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE)
+        val close = dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE)
+        clear.isEnabled = entries.length() > 0
+        if (isTvDevice() || (isTabletDevice && tabletSide && resources.configuration.navigation == Configuration.NAVIGATION_DPAD)) {
+            for (v in listOf(close, clear)) {
+                if (v.id == View.NO_ID) v.id = View.generateViewId()
+                v.background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#3B382C"))
             }
-            .setNegativeButton("닫기", null)
-        if (!deleteMode) builder.setNeutralButton("개별 삭제") { _, _ -> showWatchHistory(true) }
-            .setPositiveButton("전체 삭제") { _, _ ->
-                AlertDialog.Builder(this).setTitle("전체 기록을 삭제하시겠습니까?")
-                    .setNegativeButton("취소", null)
-                    .setPositiveButton("삭제") { _, _ -> saveWatchHistory(org.json.JSONArray()) }.show()
+            for (i in titles.indices) {
+                titles[i].nextFocusUpId = titles[(i-1).coerceAtLeast(0)].id
+                deletes[i].nextFocusUpId = deletes[(i-1).coerceAtLeast(0)].id
+                titles[i].nextFocusDownId = titles.getOrNull(i+1)?.id ?: close.id
+                deletes[i].nextFocusDownId = deletes.getOrNull(i+1)?.id ?: clear.id
             }
-        builder.show()
+            if (titles.isNotEmpty()) {
+                close.nextFocusUpId = titles.last().id
+                clear.nextFocusUpId = deletes.last().id
+                val selected = titles[focusIndex.coerceIn(0, titles.lastIndex)]
+                selected.requestFocus()
+                selected.post { scroll.smoothScrollTo(0, (selected.parent as View).top) }
+            } else close.requestFocus()
+        }
     }
 
     private fun restoreHistoryEpisode(attempt: Int = 0) {
@@ -1810,17 +2112,18 @@ class MainActivity : AppCompatActivity() {
     private fun showTvSettings() {
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (_: Exception) { "" }
         AlertDialog.Builder(this).setTitle("설정")
-            .setItems(arrayOf("사이트 주소 변경", "캐시 지우기", "앱 정보 · " + version)) { _, index ->
+            .setItems(arrayOf("날짜 및 시간", "사이트 주소 변경", "캐시 지우기", "앱 정보 · " + version)) { _, index ->
                 when (index) {
-                    0 -> showUrlDialog()
-                    1 -> AlertDialog.Builder(this).setTitle("캐시 지우기")
+                    0 -> showClockSettings()
+                    1 -> showUrlDialog()
+                    2 -> AlertDialog.Builder(this).setTitle("캐시 지우기")
                         .setMessage("임시 파일만 삭제합니다. 시청 기록은 유지됩니다.")
                         .setNegativeButton("취소", null)
                         .setPositiveButton("삭제") { _, _ ->
                             webView?.clearCache(true)
                             Toast.makeText(this, "캐시를 지웠습니다.", Toast.LENGTH_SHORT).show()
                         }.show()
-                    2 -> AlertDialog.Builder(this).setTitle("TVZOA")
+                    3 -> AlertDialog.Builder(this).setTitle("TVZOA")
                         .setMessage("버전 " + version + "\n현재 사이트: " + getSavedUrl())
                         .setPositiveButton("확인", null).show()
                 }
@@ -1885,6 +2188,11 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread {
                 when {
                     playerControlBar.visibility == View.VISIBLE -> focusFullscreenControl()
+                    isTvDevice() && topSearchBar.visibility == View.VISIBLE && tvSearchOpen -> {
+                        pendingPosterFocus = false
+                        posterFocusGeneration++
+                        etSearch.requestFocus()
+                    }
                     isTvDevice() -> focusSidebar()
                     else -> etSearch.requestFocus()
                 }
@@ -2013,8 +2321,12 @@ class MainActivity : AppCompatActivity() {
                     addressCheckPending = false
                     view?.stopLoading()
                     topProgressBar.visibility = View.GONE
+                    endListGate(pageGeneration)
                     return
                 }
+                pageGeneration++
+                listReadyGeneration = -1L
+                cancelTvSeek()
                 hidePlaybackHud()
                 phoneRestoreGeneration++
                 tabletLayoutGeneration++
@@ -2043,19 +2355,26 @@ class MainActivity : AppCompatActivity() {
                 updatePaginationState(1, 1)
                 topProgressBar.progress = 20
                 topProgressBar.visibility = View.VISIBLE
+                if (!isPlayUrl && (isTvDevice() || (isTabletDevice && tabletSide))) beginListGate(pageGeneration)
+                else endListGate(pageGeneration)
+            }
+
+            override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: android.webkit.WebResourceError?) {
+                super.onReceivedError(view, request, error)
+                if (request?.isForMainFrame == true && request.url.toString() == currentMainUrl) endListGate(pageGeneration)
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
-                injectCleanerAndAdSkipper(view)
+                cleanVisiblePage(view, url)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (url != null && isCurrentSite(Uri.parse(url))) addressCheckPending = false
+                if ((isTvDevice() || (isTabletDevice && tabletSide)) && url != currentMainUrl) return
                 topProgressBar.visibility = View.GONE
-                injectCleanerAndAdSkipper(view)
-                if (pendingPosterFocus && !currentMainPageIsPlayer) focusCategoryPoster(posterFocusGeneration)
+                cleanVisiblePage(view, url)
                 if (currentMainPageIsPlayer) restoreHistoryEpisode()
                 else if (!isTvDevice() && phoneListTopPending) {
                     phoneListTopPending = false
@@ -2102,22 +2421,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun injectCleanerAndAdSkipper(view: WebView?) {
+    private fun injectCleanerAndAdSkipper(view: WebView?, onReady: ((Boolean) -> Unit)? = null) {
         val tv = isTvDevice()
         val tabletSideMode = isTabletDevice && tabletSide
         val js = """
             (function() {
-                if (!document.documentElement || !document.body) return;
+                if (!document.documentElement || !document.body) return 'WAIT';
                 var tvMode = $tv;
+                var pageGeneration = $pageGeneration;
                 var tabletSideMode = $tabletSideMode;
                 document.documentElement.classList.toggle('tvzoa-tv', tvMode);
                 document.documentElement.classList.toggle('tvzoa-tablet-side', tabletSideMode);
                 document.documentElement.classList.toggle('tvzoa-phone', !tvMode && !tabletSideMode);
                 if (window.__tvzoaScheduleClean) {
-                    // 캐시된 문서로 돌아올 때도 네이티브의 페이지 번호를 다시 동기화한다.
-                    window.__tvzoaSentPage=null;window.__tvzoaSentPlayer=null;
-                    window.__tvzoaScheduleClean();return;
+                    // 같은 문서는 두 WebView 콜백에서 중복으로 전체 정리하지 않는다.
+                    if (tvMode || tabletSideMode) {
+                        if (window.__tvzoaPageGeneration!==pageGeneration) {
+                            window.__tvzoaPageGeneration=pageGeneration;
+                            window.__tvzoaSentPage=null;window.__tvzoaSentPlayer=null;
+                            if (window.__tvzoaCleanNow) window.__tvzoaCleanNow();
+                        }
+                    } else {
+                        window.__tvzoaSentPage=null;window.__tvzoaSentPlayer=null;
+                        window.__tvzoaScheduleClean();
+                    }
+                    return 'READY';
                 }
+                window.__tvzoaPageGeneration=pageGeneration;
                 window.open = function() { return null; };
 
                 var styleId = 'tvzoa-clean-ui-style';
@@ -2518,7 +2848,7 @@ class MainActivity : AppCompatActivity() {
                     var hasPlayer=location.pathname.indexOf('play.php')!==-1;
                     var pageBeforeHide=hasPlayer?null:(document.body.innerText||'').match(/(\d+)\s*\/\s*(\d+)\s*(?:page|페이지)/i);
                     if(!hasPlayer) document.querySelectorAll('h1,h2,h3,h4,h5,.list-title,.section-title').forEach(function(el){
-                        if(!el.querySelector('a,button,.card') && (el.textContent||'').replace(/\s+/g,'')==='콘텐츠목록') el.dataset.tvzoaListHeading='1';
+                        if(!el.querySelector('a,button,.card') && (/^콘텐츠목록$/.test((el.textContent||'').replace(/\s+/g,'')) || ((tvMode || tabletSideMode) && /^컨텐츠목록$/.test((el.textContent||'').replace(/\s+/g,''))))) el.dataset.tvzoaListHeading='1';
                     });
                     var searchUrl=new URL(location.href);
                     var isSearch=location.pathname.indexOf('search.php')!==-1 ||
@@ -2569,11 +2899,11 @@ class MainActivity : AppCompatActivity() {
 
                         var text = (block.innerText || '').trim();
                         if (text.length === 0 || text.length > 130) continue;
-                        if(!hasPlayer && !block.children.length && text.replace(/\s+/g,'')==='콘텐츠목록') {
+                        if(!hasPlayer && !block.children.length && (/^콘텐츠목록$/.test(text.replace(/\s+/g,'')) || ((tvMode || tabletSideMode) && /^컨텐츠목록$/.test(text.replace(/\s+/g,''))))) {
                             block.dataset.tvzoaListHeading='1';continue;
                         }
 
-                        if (text.indexOf('티비좋아') !== -1 && text.length < 55) {
+                        if ((text.indexOf('티비좋아') !== -1 || ((tvMode || tabletSideMode) && text.indexOf('티비좋다') !== -1)) && text.length < 55) {
                             hideElementAndEmptyParent(block);
                         } else if (text.indexOf('urlmoum') !== -1 ||
                                    text.indexOf('기억하고 확인하시면') !== -1 ||
@@ -2627,7 +2957,7 @@ class MainActivity : AppCompatActivity() {
                     var imgs = document.querySelectorAll('img');
                     for (var n = 0; n < imgs.length; n++) {
                         var img = imgs[n];
-                        if (img.dataset.tvzoaHidden === '1') continue;
+                        if (img.dataset.tvzoaHidden === '1' || ((tvMode || tabletSideMode) && img.closest('.card-img-wrap[href*="play.php"]'))) continue;
                         var nw = img.naturalWidth || 0;
                         var nh = img.naturalHeight || 0;
                         var w = img.width || 0;
@@ -2747,6 +3077,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                window.__tvzoaCleanNow=cleanPageFast;
                 cleanPageFast();
                 runAdSkipperAllFrames();
 
@@ -2790,7 +3121,6 @@ class MainActivity : AppCompatActivity() {
                                     if (k===40 && ei<episodes.length-1) focusTvItem(episodes[ei+1]);
                                     else if (k===38 && ei>0) focusTvItem(episodes[ei-1]);
                                     else if ((k===37 || k===38 && ei===0) && window.AndroidBridge) {
-                                        episode.blur();window.scrollTo(0,0);
                                         AndroidBridge.onWebViewTopReached();
                                     }
                                     return;
@@ -2871,7 +3201,10 @@ class MainActivity : AppCompatActivity() {
                     var observer = new MutationObserver(function(records) {
                         if(records.some(function(r){
                             var node=r.target.nodeType===1?r.target:r.target.parentElement;
-                            return node && !node.closest('#tvzoa-bottom-pager');
+                            if (!node || node.closest('#tvzoa-bottom-pager')) return false;
+                            var changed=Array.from(r.addedNodes).concat(Array.from(r.removedNodes));
+                            if(changed.length && changed.every(function(n){return n.nodeType===1 && n.id==='tvzoa-bottom-pager';})) return false;
+                            return true;
                         })) scheduleClean();
                     });
                     observer.observe(document.documentElement, { childList: true, subtree: true });
@@ -2881,10 +3214,12 @@ class MainActivity : AppCompatActivity() {
                     // 목록에서는 영상/광고 스캔 타이머가 필요하지 않다.
                     if(location.pathname.indexOf('play.php')!==-1) setInterval(runAdSkipperAllFrames, 350);
                 }
+                return 'READY';
             })();
         """.trimIndent()
 
-        view?.evaluateJavascript(js, null)
+        view?.evaluateJavascript(js) { result -> onReady?.invoke(result == "\"READY\"") }
     }
 }
 // === END OF FILE ===
+
