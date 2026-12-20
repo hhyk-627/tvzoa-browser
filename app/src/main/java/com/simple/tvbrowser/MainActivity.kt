@@ -9,6 +9,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
@@ -41,6 +42,9 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -79,6 +83,7 @@ class MainActivity : AppCompatActivity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isExpandedFullscreen = false
+    private var systemBarsHiddenByApp = false
     private var tvSearchOpen = false
     private var tvSearchMenu: Button? = null
     private var selectedMenu: Button? = null
@@ -145,6 +150,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         foregroundActive = true
+        syncFullscreenBars()
         updateScreenAwake()
         clockHandler.removeCallbacks(clockTick)
         clockTick.run()
@@ -194,7 +200,7 @@ class MainActivity : AppCompatActivity() {
     private fun showClockSettings() {
         val prefs = getSharedPreferences("tv_browser_prefs", MODE_PRIVATE)
         val keys = arrayOf("show_time", "show_date")
-        AlertDialog.Builder(this).setTitle("날짜 및 시간")
+        val dialog = AlertDialog.Builder(this).setTitle("날짜 및 시간")
             .setMultiChoiceItems(arrayOf("시간 표시", "날짜 표시"),
                 BooleanArray(2) { prefs.getBoolean(keys[it], true) }) { _, index, checked ->
                 prefs.edit().putBoolean(keys[index], checked).apply()
@@ -202,6 +208,37 @@ class MainActivity : AppCompatActivity() {
                 clockTick.run()
             }
             .setPositiveButton("닫기", null).show()
+        styleSettingsList(dialog)
+    }
+
+    private fun styleSettingsList(dialog: AlertDialog) {
+        val list = dialog.listView ?: return
+        list.divider = ColorDrawable(Color.parseColor("#505050"))
+        list.dividerHeight = dp(1)
+        // 기본 ListView 동작(체크/선택/클릭)은 그대로 두고 TV 포커스만 선명하게 한다.
+        if (isTvDevice() || (isTabletDevice && tabletSide && resources.configuration.navigation == Configuration.NAVIGATION_DPAD)) {
+            val highlighted = GradientDrawable().apply {
+                setColor(Color.parseColor("#37352D"))
+                setStroke(dp(2), Color.parseColor("#FFD54F"))
+                cornerRadius = dp(5).toFloat()
+            }
+            val pressed = GradientDrawable().apply {
+                setColor(Color.parseColor("#4C4533"))
+                setStroke(dp(2), Color.parseColor("#FFD54F"))
+                cornerRadius = dp(5).toFloat()
+            }
+            list.selector = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_pressed), pressed)
+                addState(intArrayOf(android.R.attr.state_focused), highlighted)
+                addState(intArrayOf(android.R.attr.state_selected), GradientDrawable().apply {
+                    setColor(Color.parseColor("#37352D"))
+                    setStroke(dp(2), Color.parseColor("#FFD54F"))
+                    cornerRadius = dp(5).toFloat()
+                })
+                addState(intArrayOf(), ColorDrawable(Color.TRANSPARENT))
+            }
+            list.setDrawSelectorOnTop(false)
+        }
     }
 
     override fun onDestroy() {
@@ -212,6 +249,27 @@ class MainActivity : AppCompatActivity() {
         earlyStyleHandler?.remove()
         earlyStyleHandler = null
         super.onDestroy()
+    }
+
+    // 앱 확장 전체화면과 WebChromeClient 전체화면 모두 시스템 상태/내비게이션 바를 숨긴다.
+    private fun syncFullscreenBars() {
+        if (isTvDevice()) return
+        val fullscreen = isExpandedFullscreen || customView != null
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (fullscreen) {
+            systemBarsHiddenByApp = true
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else if (systemBarsHiddenByApp) {
+            systemBarsHiddenByApp = false
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && (isExpandedFullscreen || customView != null || systemBarsHiddenByApp))
+            syncFullscreenBars()
     }
 
     private fun updateScreenAwake() {
@@ -451,7 +509,7 @@ class MainActivity : AppCompatActivity() {
         val keys = arrayOf("auto", "top", "side")
         val names = arrayOf("자동 (세로: 상단 / 가로: 왼쪽)", "항상 상단", "항상 왼쪽")
         val selected = keys.indexOf(prefs.getString("tablet_layout", "auto").orEmpty()).coerceAtLeast(0)
-        AlertDialog.Builder(this).setTitle("태블릿 메뉴 배치")
+        val dialog = AlertDialog.Builder(this).setTitle("태블릿 메뉴 배치")
             .setSingleChoiceItems(names, selected) { dialog, which ->
                 prefs.edit().putString("tablet_layout", keys[which]).apply()
                 dialog.dismiss()
@@ -460,10 +518,12 @@ class MainActivity : AppCompatActivity() {
             .setNeutralButton("기타 설정") { _, _ -> showTvSettings() }
             .setNegativeButton("닫기", null)
             .show()
+        styleSettingsList(dialog)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        syncFullscreenBars()
         if (isTabletDevice) syncTabletLayout(newConfig)
     }
 
@@ -1132,7 +1192,7 @@ class MainActivity : AppCompatActivity() {
         val wv = view ?: return
         val generation = pageGeneration
         val sidePage = isTvDevice() || (isTabletDevice && tabletSide)
-        if (!sidePage) {
+        if (!sidePage && !currentMainPageIsPlayer) {
             injectCleanerAndAdSkipper(wv)
             return
         }
@@ -1478,12 +1538,14 @@ class MainActivity : AppCompatActivity() {
             val res = raw?.replace("\"", "") ?: ""
             if (res == "EXPANDED") {
                 isExpandedFullscreen = true
+                endListGate(pageGeneration)
                 topMenuBar.visibility = View.GONE
                 topSearchBar.visibility = View.GONE
                 phoneHistoryRow?.visibility = View.GONE
                 tabletRail?.visibility = View.GONE
                 playerControlBar.visibility = View.GONE
                 if (!isTvDevice() && !isTabletDevice) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                syncFullscreenBars()
                 updateScreenAwake()
                 wv.requestFocus()
                 showFullscreenEntryGuide()
@@ -1532,6 +1594,7 @@ class MainActivity : AppCompatActivity() {
         if (!isTvDevice()) updatePhoneChrome()
         if (isTabletDevice) syncTabletLayout()
         if (!isTvDevice() && !isTabletDevice) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        syncFullscreenBars()
         updateScreenAwake()
         wv.evaluateJavascript(js) {
             if (restorePosition) {
@@ -1560,6 +1623,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         if (!isTvDevice() && !isTabletDevice) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        syncFullscreenBars()
         updateScreenAwake()
         updatePlayerBarVisibility(currentMainPageIsPlayer)
         if (isTabletDevice) syncTabletLayout()
@@ -2164,7 +2228,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showTvSettings() {
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (_: Exception) { "" }
-        AlertDialog.Builder(this).setTitle("설정")
+        val dialog = AlertDialog.Builder(this).setTitle("설정")
             .setItems(arrayOf("날짜 및 시간", "사이트 주소 변경", "캐시 지우기", "앱 정보 · " + version)) { _, index ->
                 when (index) {
                     0 -> showClockSettings()
@@ -2181,6 +2245,7 @@ class MainActivity : AppCompatActivity() {
                         .setPositiveButton("확인", null).show()
                 }
             }.setNegativeButton("닫기", null).show()
+        styleSettingsList(dialog)
     }
 
     inner class WebAppBridge {
@@ -2410,7 +2475,7 @@ class MainActivity : AppCompatActivity() {
                 updatePaginationState(1, 1)
                 topProgressBar.progress = 20
                 topProgressBar.visibility = View.VISIBLE
-                if (isTvDevice() || (isTabletDevice && tabletSide)) beginListGate(pageGeneration)
+                if (isPlayUrl || isTvDevice() || (isTabletDevice && tabletSide)) beginListGate(pageGeneration)
                 else endListGate(pageGeneration)
             }
 
@@ -2427,7 +2492,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (url != null && isCurrentSite(Uri.parse(url))) addressCheckPending = false
-                if ((isTvDevice() || (isTabletDevice && tabletSide)) && url != currentMainUrl) return
+                if ((currentMainPageIsPlayer || isTvDevice() || (isTabletDevice && tabletSide)) && url != currentMainUrl) return
                 topProgressBar.visibility = View.GONE
                 cleanVisiblePage(view, url)
                 if (currentMainPageIsPlayer) restoreHistoryEpisode()
@@ -2454,6 +2519,7 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 phoneHistoryRow?.visibility = View.GONE
+                endListGate(pageGeneration)
                 customView = view
                 customViewCallback = callback
                 mainContainer.visibility = View.GONE
@@ -2466,6 +2532,7 @@ class MainActivity : AppCompatActivity() {
                     )
                 )
                 if (!isTvDevice() && !isTabletDevice) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                syncFullscreenBars()
                 updateScreenAwake()
                 showFullscreenEntryGuide()
             }
@@ -2513,6 +2580,12 @@ class MainActivity : AppCompatActivity() {
                         html.tvzoa-phone main.tvzoa-list-main {
                             padding:6px 8px 8px !important;min-height:0 !important;
                         }
+                        /* 일반 목록은 제목 제거 후에도 첫 포스터까지 20/16/12px 여백을 유지한다.
+                           grid의 기존 5px(폰 4px) 상단 padding을 합산한 값이다. 검색 제목의 여백은 유지한다. */
+                        html.tvzoa-tv:not(.tvzoa-search-page) main.tvzoa-list-main {padding-top:15px !important;}
+                        html.tvzoa-tablet-side:not(.tvzoa-search-page) main.tvzoa-list-main {padding-top:11px !important;}
+                        html.tvzoa-phone:not(.tvzoa-search-page) main.tvzoa-list-main {padding-top:8px !important;}
+                        html.tvzoa-tablet.tvzoa-phone:not(.tvzoa-search-page) main.tvzoa-list-main {padding-top:12px !important;}
                         .tvzoa-poster-grid {
                             display:grid !important; gap:10px !important; padding:5px !important;
                             width:100% !important; box-sizing:border-box !important;
@@ -2557,12 +2630,14 @@ class MainActivity : AppCompatActivity() {
                         }
                         html.tvzoa-phone:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box {
                             width:100% !important;min-width:0 !important;min-height:0 !important;
-                            height:auto !important;max-height:60vh !important;aspect-ratio:16/9 !important;
-                            margin:0 !important;overflow:hidden !important;
+                            height:calc(56.25vw - 6.75px) !important;max-height:60vh !important;aspect-ratio:16/9 !important;
+                            margin:0 !important;overflow:hidden !important;box-sizing:border-box !important;
+                            flex-shrink:0 !important;background:#000 !important;overflow-anchor:none !important;
                         }
                         html.tvzoa-phone:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box video,
                         html.tvzoa-phone:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box iframe {
-                            width:100% !important;height:100% !important;object-fit:contain !important;
+                            display:block !important;width:100% !important;height:100% !important;object-fit:contain !important;
+                            min-height:0 !important;max-height:100% !important;
                         }
                         html.tvzoa-phone:not(.tvzoa-expanded) .tvzoa-player-split .mac-info-box {
                             width:100% !important;max-height:none !important;min-height:0 !important;
@@ -2610,18 +2685,20 @@ class MainActivity : AppCompatActivity() {
                         html.tvzoa-tablet-side:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box {
                             width:100% !important;max-height:calc(100vh - 20px) !important;
                             margin:0 !important;min-width:0 !important;aspect-ratio:16/9 !important;
-                            height:auto !important;overflow:hidden !important;
+                            height:calc(39.375vw - 12.6px) !important;overflow:hidden !important;
+                            box-sizing:border-box !important;background:#000 !important;overflow-anchor:none !important;
                         }
                         html.tvzoa-tv:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box video,
                         html.tvzoa-tablet-side:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box video,
                         html.tvzoa-tablet-side:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box iframe {
-                            width:100% !important;height:100% !important;max-height:calc(100vh - 20px) !important;
-                            object-fit:contain !important;
+                            display:block !important;width:100% !important;height:100% !important;max-height:100% !important;
+                            object-fit:contain !important;min-height:0 !important;
                         }
                         html.tvzoa-tv:not(.tvzoa-expanded) .tvzoa-player-split .mac-info-box,
                         html.tvzoa-tablet-side:not(.tvzoa-expanded) .tvzoa-player-split .mac-info-box {
-                            width:100% !important;max-height:calc(100vh - 20px) !important;
-                            min-width:0 !important;overflow:auto !important;padding:10px !important;
+                            width:100% !important;height:calc(100vh - 20px) !important;max-height:calc(100vh - 20px) !important;
+                            min-width:0 !important;min-height:0 !important;overflow:auto !important;padding:10px !important;
+                            scrollbar-gutter:stable;
                             box-sizing:border-box !important;margin:0 !important;
                         }
                         html.tvzoa-tv:not(.tvzoa-expanded) .tvzoa-player-split .mac-episode-grid,
@@ -2763,6 +2840,20 @@ class MainActivity : AppCompatActivity() {
     """.trimIndent()
 
     // 최초 화면이 그려지기 전에 같은 스타일을 설치한다. 승인된 사이트의 메인 문서만 대상이다.
+    private fun listHeadingScript(): String = """
+        var tvzoaHeadingSelector='h1,h2,h3,h4,h5,h6,[role="heading"],.list-title,.section-title,div,p,span,strong,b,section';
+        function tvzoaHideListHeading(el) {
+            if(!el||el.nodeType!==1)return;
+            // 콘텐츠 제목/검색 결과/회차/버튼은 숨기지 않는다. 일반 목록 제목만 정확히 비교한다.
+            var candidate=location.pathname.indexOf('play.php')===-1 &&
+                !el.closest('.card,.tvzoa-poster-grid,.mac-info-box,.mac-player-box,form,#tvzoa-bottom-pager') &&
+                el.children.length<=4 && !el.querySelector('a[href],button,input,select,textarea,img,video,iframe,.card,.tvzoa-poster-grid,form');
+            var t=candidate?(el.textContent||'').replace(/[\s\u200B-\u200D\uFEFF]/g,''):'';
+            var hide=/^(?:콘텐츠|컨텐츠|콘텐트|컨텐트)목록[:：]?$/.test(t);
+            tvzoaMarker(el,'data-tvzoa-list-heading',hide);
+        }
+    """.trimIndent()
+
     private fun registerEarlyStyle(wv: WebView) {
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
         val uri = Uri.parse(getSavedUrl())
@@ -2773,7 +2864,8 @@ class MainActivity : AppCompatActivity() {
         val origin = scheme + "://" + host + (if (port == -1 || (scheme == "https" && port == 443) || (scheme == "http" && port == 80)) "" else ":" + port)
         val tv = isTvDevice()
         val side = isTabletDevice && tabletSide
-        val key = "$origin|$tv|$side"
+        val tablet = isTabletDevice
+        val key = "$origin|$tv|$side|$tablet"
         if (earlyStyleKey == key && earlyStyleHandler != null) return
         try {
             earlyStyleHandler?.remove()
@@ -2783,6 +2875,7 @@ class MainActivity : AppCompatActivity() {
                 (function(){
                     if(window!==window.top || location.origin!==${JSONObject.quote(origin)}) return;
                     ${searchFormScript()}
+                    ${listHeadingScript()}
                     function prepareRoot(){
                         var root=document.documentElement;
                         if(!root) return false;
@@ -2791,6 +2884,7 @@ class MainActivity : AppCompatActivity() {
                             root.classList.toggle('tvzoa-tablet-side', $side);
                             root.classList.toggle('tvzoa-phone', !$tv && !$side);
                         }
+                        root.classList.toggle('tvzoa-tablet', $tablet);
                         root.classList.toggle('tvzoa-search-page',tvzoaSearchPage());
                         root.classList.toggle('tvzoa-player-page',location.pathname.indexOf('play.php')!==-1);
                         if(!document.getElementById('tvzoa-clean-ui-style')){
@@ -2819,6 +2913,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     function markHeading(el){
                         if(!el)return;
+                        tvzoaHideListHeading(el);
                         var safe=!el.children.length || (el.children.length===1&&!el.firstElementChild.children.length);
                         if(!safe||el.closest('.card,.mac-info-box,.mac-player-box,form,.tvzoa-poster-grid')||
                             el.querySelector('a[href*="play.php"],img,video,iframe,form,button,.card')){
@@ -2826,11 +2921,9 @@ class MainActivity : AppCompatActivity() {
                             return;
                         }
                         var t=(el.textContent||'').replace(/\s+/g,'');
-                        var sideMode=document.documentElement.matches('.tvzoa-tv,.tvzoa-tablet-side');
-                        tvzoaMarker(el,'data-tvzoa-early-hidden',
-                            t==='티비좋다'||t==='티비좋아'||t==='콘텐츠목록'||(sideMode&&t==='컨텐츠목록'));
+                        tvzoaMarker(el,'data-tvzoa-early-hidden',t==='티비좋다'||t==='티비좋아');
                     }
-                    var headingSelector='h1,h2,h3,h4,h5,.list-title,.section-title,div,p,span';
+                    var headingSelector=tvzoaHeadingSelector;
                     function earlyNode(node){
                         if(!node||node.nodeType!==1) return;
                         forMatches(node,headingSelector,markHeading);
@@ -2846,17 +2939,19 @@ class MainActivity : AppCompatActivity() {
                         if(!document.documentElement)return;
                         if(!document.getElementById('tvzoa-clean-ui-style'))prepareRoot();
                         records.forEach(function(r){
-                            if(r.target.nodeType===1){
-                                var target=r.target;
+                            var target=r.target.nodeType===1?r.target:r.target.parentElement;
+                            if(target){
                                 if(target.matches('.mac-player-container,.mac-info-box,.mac-player-box'))markPlayer(target);
                                 if(target.matches(headingSelector))markHeading(target);
+                                var marked=target.parentElement&&target.parentElement.closest('[data-tvzoa-list-heading="1"]');
+                                if(marked)tvzoaHideListHeading(marked);
                                 var form=target.closest('form.filter-bar');
                                 if(form)tvzoaUpdateSearchForm(form,false);
                             }
                             r.addedNodes.forEach(earlyNode);
                         });
                     });
-                    early.observe(document,{childList:true,subtree:true});
+                    early.observe(document,{childList:true,subtree:true,characterData:true});
                     // 초기 파싱 후 일반 정리 코드가 후속 변경을 맡는다.
                     window.__tvzoaStopEarlyStyleObserver=function(){early.disconnect();};
                     document.addEventListener('DOMContentLoaded',function(){
@@ -2877,6 +2972,7 @@ class MainActivity : AppCompatActivity() {
     private fun injectCleanerAndAdSkipper(view: WebView?, onReady: ((Boolean) -> Unit)? = null) {
         val tv = isTvDevice()
         val tabletSideMode = isTabletDevice && tabletSide
+        val tablet = isTabletDevice
         val js = """
             (function() {
                 if (!document.documentElement || !document.body) return 'WAIT';
@@ -2886,17 +2982,20 @@ class MainActivity : AppCompatActivity() {
                 document.documentElement.classList.toggle('tvzoa-tv', tvMode);
                 document.documentElement.classList.toggle('tvzoa-tablet-side', tabletSideMode);
                 document.documentElement.classList.toggle('tvzoa-phone', !tvMode && !tabletSideMode);
+                document.documentElement.classList.toggle('tvzoa-tablet', $tablet);
                 ${searchFormScript()}
+                ${listHeadingScript()}
                 document.documentElement.classList.toggle('tvzoa-search-page',tvzoaSearchPage());
                 // 최초 HTML의 구조만 기다린다. 영상/이미지 준비 상태는 기다리지 않는다.
-                if ((tvMode || tabletSideMode) && document.readyState==='loading') {
-                    var player=location.pathname.indexOf('play.php')!==-1;
-                    if (player ? !document.querySelector('.mac-player-container .mac-info-box .mac-episode-grid') :
+                var player=location.pathname.indexOf('play.php')!==-1;
+                if ((player || tvMode || tabletSideMode) && document.readyState==='loading') {
+                    if (player ? !(document.querySelector('.mac-player-container .mac-player-box') &&
+                        document.querySelector('.mac-player-container .mac-info-box .mac-episode-grid .mac-ep-btn')) :
                         !document.querySelector('.card-img-wrap[href*="play.php"]')) return 'WAIT';
                 }
                 if (window.__tvzoaScheduleClean) {
                     // 같은 문서는 두 WebView 콜백에서 중복으로 전체 정리하지 않는다.
-                    if (tvMode || tabletSideMode) {
+                    if (player || tvMode || tabletSideMode) {
                         if (window.__tvzoaPageGeneration!==pageGeneration) {
                             window.__tvzoaPageGeneration=pageGeneration;
                             window.__tvzoaSentPage=null;window.__tvzoaSentPlayer=null;
@@ -2963,7 +3062,15 @@ class MainActivity : AppCompatActivity() {
                             else if(r.bottom>p.bottom-5) panel.scrollTop+=r.bottom-p.bottom+5;
                         }
                         window.scrollTo(0,0);
-                    } else el.scrollIntoView({behavior:'auto',block:'nearest',inline:'nearest'});
+                    } else {
+                        var grid=el.closest('.tvzoa-poster-grid');
+                        if(grid && !tvzoaSearchPage() && grid===document.querySelector('.tvzoa-poster-grid')){
+                            var cols=getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).length||1;
+                            var all=Array.from(grid.querySelectorAll('a.card-img-wrap[href*="play.php"]'));
+                            if(all.indexOf(el)>=0&&all.indexOf(el)<cols){window.scrollTo(0,0);return;}
+                        }
+                        el.scrollIntoView({behavior:'auto',block:'nearest',inline:'nearest'});
+                    }
                 }
                 function focusTvItem(el) {
                     if (!el || !isVisibleFocus(el)) return false;
@@ -3080,6 +3187,10 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
+                    configurePlayerLayout();
+                }
+
+                function configurePlayerLayout() {
                     document.documentElement.classList.toggle('tvzoa-player-page',location.pathname.indexOf('play.php')!==-1);
                     var playerContainer=document.querySelector('.mac-player-container');
                     if (playerContainer && playerContainer.querySelector('.mac-player-box') &&
@@ -3102,14 +3213,27 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                function bindHistoryVideo() {
+                    var historyVideo=document.querySelector('#mac-video');
+                    if(historyVideo && !historyVideo.__tvzoaHistoryListener){
+                        historyVideo.__tvzoaHistoryListener=true;
+                        historyVideo.addEventListener('playing',function(){setTimeout(recordHistory,400);});
+                        historyVideo.addEventListener('loadeddata',function(){setTimeout(recordHistory,400);});
+                    }
+                    recordHistory();
+                }
+
+                function refreshPlayerStructure() {
+                    configurePlayerLayout();
+                    bindHistoryVideo();
+                }
+
                 function cleanPageFast() {
                     if (!document.body) return;
 
                     var hasPlayer=location.pathname.indexOf('play.php')!==-1;
                     var pageBeforeHide=hasPlayer?null:(document.body.innerText||'').match(/(\d+)\s*\/\s*(\d+)\s*(?:page|페이지)/i);
-                    if(!hasPlayer) document.querySelectorAll('h1,h2,h3,h4,h5,.list-title,.section-title').forEach(function(el){
-                        if(!el.querySelector('a,button,.card') && (/^콘텐츠목록$/.test((el.textContent||'').replace(/\s+/g,'')) || ((tvMode || tabletSideMode) && /^컨텐츠목록$/.test((el.textContent||'').replace(/\s+/g,''))))) el.dataset.tvzoaListHeading='1';
-                    });
+                    if(!hasPlayer) document.querySelectorAll(tvzoaHeadingSelector).forEach(tvzoaHideListHeading);
                     document.documentElement.classList.toggle('tvzoa-search-page',tvzoaSearchPage());
                     document.querySelectorAll('form.filter-bar').forEach(function(form){tvzoaUpdateSearchForm(form,true);});
 
@@ -3141,10 +3265,6 @@ class MainActivity : AppCompatActivity() {
 
                         var text = (block.innerText || '').trim();
                         if (text.length === 0 || text.length > 130) continue;
-                        if(!hasPlayer && !block.children.length && (/^콘텐츠목록$/.test(text.replace(/\s+/g,'')) || ((tvMode || tabletSideMode) && /^컨텐츠목록$/.test(text.replace(/\s+/g,''))))) {
-                            block.dataset.tvzoaListHeading='1';continue;
-                        }
-
                         if ((text.indexOf('티비좋아') !== -1 || ((tvMode || tabletSideMode) && text.indexOf('티비좋다') !== -1)) && text.length < 55) {
                             hideElementAndEmptyParent(block);
                         } else if (text.indexOf('urlmoum') !== -1 ||
@@ -3236,13 +3356,7 @@ class MainActivity : AppCompatActivity() {
                         });
                         updateBottomPager(curPage,totPage);
                     }
-                    var historyVideo=document.querySelector('#mac-video');
-                    if(historyVideo && !historyVideo.__tvzoaHistoryListener){
-                        historyVideo.__tvzoaHistoryListener=true;
-                        historyVideo.addEventListener('playing',function(){setTimeout(recordHistory,400);});
-                        historyVideo.addEventListener('loadeddata',function(){setTimeout(recordHistory,400);});
-                    }
-                    recordHistory();
+                    bindHistoryVideo();
                     var stateKey=curPage+'/'+totPage;
                     if (window.AndroidBridge && window.AndroidBridge.onPaginationStateChanged && window.__tvzoaSentPage!==stateKey) {
                         window.__tvzoaSentPage=stateKey;
@@ -3392,6 +3506,7 @@ class MainActivity : AppCompatActivity() {
                                         var prev=Array.from(rows[gi-1].querySelectorAll('a.card-img-wrap[href*="play.php"]')).filter(isVisibleFocus);
                                         focusTvItem(prev[Math.max(0,prev.length-columns+idx%columns)] || prev[prev.length-1]);
                                     } else {
+                                        if(!tvzoaSearchPage()) window.scrollTo(0,0);
                                         var filter=Array.from(document.querySelectorAll('form.filter-bar select')).find(isVisibleFocus);
                                         if (filter) focusTvItem(filter);
                                         else if (window.AndroidBridge) AndroidBridge.onWebViewTopReached();
@@ -3442,28 +3557,64 @@ class MainActivity : AppCompatActivity() {
                         },180);
                     }
                     window.__tvzoaScheduleClean=scheduleClean;
+                    var playerRefreshTimer=0;
+                    function schedulePlayerRefresh() {
+                        if(playerRefreshTimer) return;
+                        playerRefreshTimer=setTimeout(function(){
+                            playerRefreshTimer=0;
+                            if(!document.hidden) refreshPlayerStructure();
+                        },0);
+                    }
+                    var playerStructure='.mac-player-container,.mac-player-box,.mac-info-box,.mac-episode-grid,.mac-ep-btn,#mac-video';
                     var observer = new MutationObserver(function(records) {
-                        if(records.some(function(r){
+                        var isPlayer=location.pathname.indexOf('play.php')!==-1, full=false, playerChanged=false;
+                        records.forEach(function(r){
                             var node=r.target.nodeType===1?r.target:r.target.parentElement;
-                            if (!node || node.closest('#tvzoa-bottom-pager')) return false;
+                            if(!node||node.closest('#tvzoa-bottom-pager'))return;
                             var changed=Array.from(r.addedNodes).concat(Array.from(r.removedNodes));
-                            if(changed.length && changed.every(function(n){return n.nodeType===1 && n.id==='tvzoa-bottom-pager';})) return false;
-                            if(tvMode || document.documentElement.classList.contains('tvzoa-tablet-side')){
-                                // 영상 버퍼/컨트롤 내부 변경과 단순 회차/포스터 텍스트 변화는 전체 레이아웃 재정리 대상이 아니다.
-                                if(node.closest('.mac-player-box')){
-                                    return changed.some(function(n){return n.nodeType===1 && (n.matches('#mac-video')||n.querySelector('#mac-video'));});
-                                }
-                                if(node.closest('.card,.mac-ep-btn') && changed.every(function(n){return n.nodeType===3;})) return false;
-                                if(node.closest('form.filter-bar')) return changed.some(function(n){return n.nodeType===1;});
-                                return changed.some(function(n){return n.nodeType===1;});
+                            if(!isPlayer){
+                                // 뒤늦게 생긴 일반 목록 제목도 다음 화면 그리기 전에 제거한다.
+                                if(node.matches(tvzoaHeadingSelector))tvzoaHideListHeading(node);
+                                var marked=node.parentElement&&node.parentElement.closest('[data-tvzoa-list-heading="1"]');
+                                if(marked)tvzoaHideListHeading(marked);
+                                changed.forEach(function(n){
+                                    if(n.nodeType!==1)return;
+                                    if(n.matches(tvzoaHeadingSelector))tvzoaHideListHeading(n);
+                                    n.querySelectorAll(tvzoaHeadingSelector).forEach(tvzoaHideListHeading);
+                                });
+                                if(r.type==='characterData')return;
+                                if(changed.length&&changed.every(function(n){return n.nodeType===1&&n.id==='tvzoa-bottom-pager';}))return;
+                                if((tvMode||document.documentElement.classList.contains('tvzoa-tablet-side'))&&
+                                    changed.every(function(n){return n.nodeType===3;}))return;
+                                full=true;
+                                return;
                             }
-                            return true;
-                        })) scheduleClean();
+                            if(r.type!=='childList')return;
+                            // 플레이어의 버퍼링용 DOM/컨트롤 변경은 전체 레이아웃 정리와 분리한다.
+                            // 실제 영상 노드 또는 회차 구조가 추가/교체된 경우에만 해당 구조를 재설정한다.
+                            var structural=changed.some(function(n){
+                                return n.nodeType===1&&(n.matches(playerStructure)||n.querySelector(playerStructure));
+                            });
+                            if(node.closest('.mac-player-box,.mac-info-box,.mac-episode-grid,.mac-ep-btn')){
+                                if(structural)playerChanged=true;
+                                return;
+                            }
+                            if(structural){playerChanged=true;return;}
+                            // 플레이어 내부의 비구조적 변화는 전체 스캔하지 않는다.
+                            if(node.closest('.mac-player-container'))return;
+                            if(changed.some(function(n){return n.nodeType===1;}))full=true;
+                        });
+                        if(full)scheduleClean();
+                        else if(playerChanged)schedulePlayerRefresh();
                     });
-                    observer.observe(document.documentElement, { childList: true, subtree: true });
-                    if(window.__tvzoaStopEarlyStyleObserver) window.__tvzoaStopEarlyStyleObserver();
+                    observer.observe(document.documentElement, {childList:true,subtree:true,characterData:!player});
+                    if(window.__tvzoaStopEarlyStyleObserver)window.__tvzoaStopEarlyStyleObserver();
                     document.addEventListener('visibilitychange',function(){
-                        if(!document.hidden){scheduleClean();runAdSkipperAllFrames();}
+                        if(!document.hidden){
+                            if(location.pathname.indexOf('play.php')!==-1) schedulePlayerRefresh();
+                            else scheduleClean();
+                            runAdSkipperAllFrames();
+                        }
                     });
                     // 목록에서는 영상/광고 스캔 타이머가 필요하지 않다.
                     if(location.pathname.indexOf('play.php')!==-1) setInterval(runAdSkipperAllFrames, 350);
