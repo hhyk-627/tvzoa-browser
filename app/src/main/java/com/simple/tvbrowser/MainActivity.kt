@@ -72,7 +72,11 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnClearSearch: Button
     private lateinit var btnSearch: Button
 
-    private val defaultUrl = "https://tvzoa04.live/"
+    private val defaultUrl = "https://tvzota.top/"
+    // 확인된 이전 주소 -> 새 주소만 사용자 확인 없이 변경한다.
+    private val verifiedSiteMigrations = mapOf("tvzoa04.live" to "tvzota.top")
+    private var addressCheckPending = false
+    private var addressChangePromptOpen = false
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isExpandedFullscreen = false
@@ -158,7 +162,7 @@ class MainActivity : AppCompatActivity() {
             )
 
             setupWebView(wv)
-            wv.loadUrl(getSavedUrl())
+            loadSitePage(getSavedUrl())
 
             if (isTvDevice()) {
                 btnMenuAll.requestFocus()
@@ -236,16 +240,64 @@ class MainActivity : AppCompatActivity() {
         } else {
             "https://$url"
         }
-        getSharedPreferences("tv_browser_prefs", Context.MODE_PRIVATE)
+        val previous = Uri.parse(getSavedUrl())
+        val next = Uri.parse(formatted)
+        val editor = getSharedPreferences("tv_browser_prefs", Context.MODE_PRIVATE)
             .edit()
             .putString("home_url", formatted)
-            .apply()
+        if (previous.scheme != next.scheme || previous.authority != next.authority) {
+            editor.remove("search_form_info")
+        }
+        editor.apply()
+    }
+
+    private fun isCurrentSite(uri: Uri): Boolean {
+        val home = Uri.parse(getSavedUrl())
+        val homeHost = home.host?.lowercase() ?: return false
+        val host = uri.host?.lowercase() ?: return false
+        return (uri.scheme == "https" || uri.scheme == "http") &&
+            uri.userInfo == null &&
+            (host == homeHost || host.endsWith(".$homeHost"))
+    }
+
+    private fun loadSitePage(url: String) {
+        // 주소 감지는 앱 시작 및 앱의 목록 메뉴 이동에 한정한다.
+        addressCheckPending = true
+        webView?.loadUrl(url)
+    }
+
+    private fun migrationOrigin(uri: Uri): String? {
+        val host = uri.host?.lowercase() ?: return null
+        val path = uri.path.orEmpty()
+        // 외부 광고 링크, 플레이어, 비 HTTPS 주소 등은 주소 변경 후보에서 제외.
+        if (uri.scheme != "https" || uri.userInfo != null ||
+            (uri.port != -1 && uri.port != 443) ||
+            !host.matches(Regex("[a-z0-9][a-z0-9.-]*\\.[a-z]{2,}")) ||
+            host.contains("..") || isBlockedAdRequest(uri) ||
+            (path.isNotEmpty() && path != "/" && path != "/detail.php")) return null
+        return Uri.Builder().scheme("https").authority(host).path("/").build().toString()
+    }
+
+    private fun requestAddressChange(newOrigin: String) {
+        if (addressChangePromptOpen || isFinishing || isDestroyed) return
+        addressCheckPending = false
+        addressChangePromptOpen = true
+        AlertDialog.Builder(this)
+            .setTitle("사이트 주소 변경 감지")
+            .setMessage("서버가 다른 사이트 주소로 이동을 요청했습니다.\n\n$newOrigin\n\n새 주소를 신뢰할 수 있을 때만 변경하세요.")
+            .setPositiveButton("변경 및 이동") { _, _ ->
+                saveUrl(newOrigin)
+                loadSitePage(getSavedUrl())
+            }
+            .setNegativeButton("취소", null)
+            .setOnDismissListener { addressChangePromptOpen = false }
+            .show()
     }
 
     private fun saveSearchFormInfo(jsonStr: String) {
         try {
             val obj = JSONObject(jsonStr)
-            if (obj.optString("action").isNotEmpty()) {
+            if (isCurrentSite(Uri.parse(obj.optString("action")))) {
                 getSharedPreferences("tv_browser_prefs", Context.MODE_PRIVATE)
                     .edit()
                     .putString("search_form_info", jsonStr)
@@ -259,7 +311,7 @@ class MainActivity : AppCompatActivity() {
         return try {
             val prefs = getSharedPreferences("tv_browser_prefs", Context.MODE_PRIVATE)
             val raw = prefs.getString("search_form_info", null) ?: return null
-            JSONObject(raw)
+            JSONObject(raw).takeIf { isCurrentSite(Uri.parse(it.optString("action"))) }
         } catch (_: Exception) {
             null
         }
@@ -282,7 +334,7 @@ class MainActivity : AppCompatActivity() {
         val base = Uri.parse(getSavedUrl())
         val builder = Uri.Builder()
             .scheme(base.scheme ?: "https")
-            .authority(base.authority ?: "tvzoa04.live")
+            .authority(base.authority ?: "tvzota.top")
             .path("/detail.php")
         if (!catParam.isNullOrEmpty()) {
             builder.appendQueryParameter("cat", catParam)
@@ -293,23 +345,23 @@ class MainActivity : AppCompatActivity() {
     private fun setupTopMenus() {
         btnMenuMovie.setOnClickListener {
             highlightMenu(btnMenuMovie)
-            webView?.loadUrl(buildCategoryUrl("movie"))
+            loadSitePage(buildCategoryUrl("movie"))
         }
         btnMenuDrama.setOnClickListener {
             highlightMenu(btnMenuDrama)
-            webView?.loadUrl(buildCategoryUrl("drama"))
+            loadSitePage(buildCategoryUrl("drama"))
         }
         btnMenuEnt.setOnClickListener {
             highlightMenu(btnMenuEnt)
-            webView?.loadUrl(buildCategoryUrl("variety"))
+            loadSitePage(buildCategoryUrl("variety"))
         }
         btnMenuDoc.setOnClickListener {
             highlightMenu(btnMenuDoc)
-            webView?.loadUrl(buildCategoryUrl("news"))
+            loadSitePage(buildCategoryUrl("news"))
         }
         btnMenuAll.setOnClickListener {
             highlightMenu(btnMenuAll)
-            webView?.loadUrl(buildCategoryUrl(null))
+            loadSitePage(buildCategoryUrl(null))
         }
         btnMenuAll.setOnLongClickListener {
             showUrlDialog()
@@ -987,7 +1039,7 @@ class MainActivity : AppCompatActivity() {
                 val newUrl = input.text.toString().trim()
                 if (newUrl.isNotEmpty()) {
                     saveUrl(newUrl)
-                    webView?.loadUrl(getSavedUrl())
+                    loadSitePage(getSavedUrl())
                 }
             }
             .setNegativeButton("취소", null)
@@ -1106,16 +1158,30 @@ class MainActivity : AppCompatActivity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): Boolean {
-                if (request?.isForMainFrame == false) {
+                if (request == null || !request.isForMainFrame) {
                     return false
                 }
 
-                val targetUri = request?.url ?: return false
-                val targetHost = targetUri.host?.lowercase() ?: return true
-                val homeHost = Uri.parse(getSavedUrl()).host?.lowercase() ?: ""
+                val targetUri = request.url
+                if (isCurrentSite(targetUri)) return false
 
-                if (targetHost == homeHost || targetHost.endsWith(".$homeHost")) {
-                    return false
+                // 서버에서 직접 보낸 HTTP 리다이렉트만 주소 변경 후보로 처리.
+                // 일반 외부 웹 링크와 영상/광고 이동의 기존 차단은 유지한다.
+                if (addressCheckPending && request.isRedirect && !request.hasGesture()) {
+                    val newOrigin = migrationOrigin(targetUri)
+                    if (newOrigin != null) {
+                        val oldHost = Uri.parse(getSavedUrl()).host?.lowercase()
+                        val newHost = targetUri.host?.lowercase()
+                        if (oldHost != null && newHost != null &&
+                            verifiedSiteMigrations[oldHost] == newHost) {
+                            saveUrl(newOrigin)
+                            addressCheckPending = false
+                            Toast.makeText(this@MainActivity, "사이트 주소가 자동 변경되었습니다.", Toast.LENGTH_SHORT).show()
+                            return false
+                        }
+                        requestAddressChange(newOrigin)
+                        return true
+                    }
                 }
 
                 Toast.makeText(this@MainActivity, "외부 광고 이동 차단됨", Toast.LENGTH_SHORT).show()
@@ -1124,6 +1190,13 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                // 콜백을 거치지 않은 예외적인 외부 메인 프레임 이동도 차단한다.
+                if (url != null && !isCurrentSite(Uri.parse(url))) {
+                    addressCheckPending = false
+                    view?.stopLoading()
+                    topProgressBar.visibility = View.GONE
+                    return
+                }
                 resourceInjectCount = 0
                 if (isExpandedFullscreen) {
                     exitExpandedFullscreen()
@@ -1151,6 +1224,7 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                if (url != null && isCurrentSite(Uri.parse(url))) addressCheckPending = false
                 topProgressBar.visibility = View.GONE
                 injectCleanerAndAdSkipper(view)
             }
@@ -1299,6 +1373,20 @@ class MainActivity : AppCompatActivity() {
 
                 function cleanPageFast() {
                     if (!document.body) return;
+
+                    // 콘텐츠 목록 필터의 중복 검색 입력칸만 숨긴다.
+                    // 검색 form/input은 제거하지 않아 앱 상단 검색과 필터 제출은 유지된다.
+                    var duplicateSearchInputs = document.querySelectorAll('form.filter-bar input[type="search"][name="q"]');
+                    for (var ds = 0; ds < duplicateSearchInputs.length; ds++) {
+                        var duplicateInput = duplicateSearchInputs[ds];
+                        var searchGroup = duplicateInput.closest('.filter-group');
+                        if (searchGroup && !searchGroup.querySelector('select, textarea, button, input:not([name="q"])')) {
+                            searchGroup.style.setProperty('display', 'none', 'important');
+                        } else {
+                            duplicateInput.style.setProperty('display', 'none', 'important');
+                        }
+                        duplicateInput.setAttribute('tabindex', '-1');
+                    }
 
                     if (!window.__tvzoaSearchSent) {
                         var inputs = document.querySelectorAll('input');
