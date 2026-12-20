@@ -85,6 +85,11 @@ class MainActivity : AppCompatActivity() {
     private var lastMediaActionAt = 0L
     private var currentMainPageIsPlayer = false
     private var foregroundActive = false
+    private var isTabletDevice = false
+    private var tabletSide = false
+    private var tabletRail: LinearLayout? = null
+    private val tabletMenuButtons = linkedMapOf<Button, Button>()
+    private var tabletLayoutGeneration = 0
     private var phoneHistoryRow: LinearLayout? = null
     private var currentMainUrl: String? = null
     private var phoneListTopPending = false
@@ -101,7 +106,7 @@ class MainActivity : AppCompatActivity() {
         override fun run() {
             tvClock?.text = java.text.SimpleDateFormat("MM월 dd일 (EEE)\nHH:mm", java.util.Locale.KOREAN)
                 .format(java.util.Date())
-            if (foregroundActive && tvClock != null) clockHandler.postDelayed(this, 15000L)
+            if (foregroundActive && tvClock != null && (!isTabletDevice || tabletSide)) clockHandler.postDelayed(this, 15000L)
         }
     }
 
@@ -111,6 +116,7 @@ class MainActivity : AppCompatActivity() {
         updateScreenAwake()
         clockHandler.removeCallbacks(clockTick)
         clockTick.run()
+        if (isTabletDevice) syncTabletLayout()
     }
 
     override fun onPause() {
@@ -164,7 +170,13 @@ class MainActivity : AppCompatActivity() {
         btnClearSearch = findViewById(R.id.btnClearSearch)
         btnSearch = findViewById(R.id.btnSearch)
 
-        if (isTvDevice()) setupTvSidebar() else setupPhoneMenu()
+        isTabletDevice = !isTvDevice() && resources.configuration.smallestScreenWidthDp >= 600
+        tabletSide = desiredTabletSide()
+        if (isTvDevice()) setupTvSidebar()
+        else {
+            setupPhoneMenu()
+            if (isTabletDevice) setupTabletShell()
+        }
         applyRemoteFocusStyles()
         setupTopMenus()
         setupTopSearch()
@@ -248,8 +260,182 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showPhoneWatchHistory() }
         }
         row.addView(history, LinearLayout.LayoutParams(-2, dp(40)))
+        if (isTabletDevice) {
+            val settings = Button(this).apply {
+                text = "⚙ 설정"
+                textSize = 14f
+                setTextColor(Color.parseColor("#FFD54F"))
+                minHeight = 0
+                minimumHeight = 0
+                setPadding(dp(12), 0, dp(12), 0)
+                background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#333333"))
+                setOnClickListener { showTabletSettings() }
+            }
+            row.addView(settings, LinearLayout.LayoutParams(-2, dp(40)))
+        }
         mainContainer.addView(row, mainContainer.indexOfChild(topSearchBar) + 1, LinearLayout.LayoutParams(-1, dp(40)))
         phoneHistoryRow = row
+    }
+
+    private fun desiredTabletSide(config: Configuration = resources.configuration): Boolean {
+        if (!isTabletDevice) return false
+        return when (getSharedPreferences("tv_browser_prefs", MODE_PRIVATE).getString("tablet_layout", "auto")) {
+            "top" -> false
+            "side" -> true
+            else -> config.orientation == Configuration.ORIENTATION_LANDSCAPE
+        }
+    }
+
+    private fun tabletRailWidth(config: Configuration = resources.configuration): Int =
+        dp((config.screenWidthDp * 0.15f).toInt().coerceIn(112, 200))
+
+    // 태블릿은 시작할 때만 컨테이너를 구성한다. 회전 중에는 WebView를 분리하지 않는다.
+    private fun setupTabletShell() {
+        val contentChildren = (0 until mainContainer.childCount).map { mainContainer.getChildAt(it) }
+        mainContainer.removeAllViews()
+        mainContainer.orientation = LinearLayout.HORIZONTAL
+        val rail = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.TOP
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            setBackgroundColor(Color.parseColor("#1A1A1A"))
+            layoutParams = LinearLayout.LayoutParams(tabletRailWidth(), -1)
+        }
+        tabletRail = rail
+        val clock = TextView(this).apply {
+            textSize = 15f
+            setTextColor(Color.parseColor("#E0E0E0"))
+            gravity = Gravity.CENTER
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        tvClock = clock
+        rail.addView(clock, LinearLayout.LayoutParams(-1, -2))
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val scroll = android.widget.ScrollView(this).apply {
+            isFillViewport = true
+            isVerticalScrollBarEnabled = false
+            addView(body, FrameLayout.LayoutParams(-1, -2))
+        }
+        rail.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        fun item(label: String, action: () -> Unit): Button = Button(this).apply {
+            id = View.generateViewId()
+            text = label
+            textSize = 15f
+            setTextColor(Color.parseColor("#E0E0E0"))
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(9), 0, dp(4), 0)
+            background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#333333"))
+            layoutParams = LinearLayout.LayoutParams(-1, dp(44)).apply { bottomMargin = dp(2) }
+            setOnClickListener { action() }
+        }
+        body.addView(item("검색") {
+            tvSearchOpen = true
+            updatePhoneChrome()
+            etSearch.requestFocus()
+            etSearch.post {
+                (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+                    ?.showSoftInput(etSearch, InputMethodManager.SHOW_IMPLICIT)
+            }
+        })
+        for ((original, label) in listOf(
+            btnMenuAll to "홈", btnMenuMovie to "영화", btnMenuDrama to "드라마",
+            btnMenuEnt to "예능", btnMenuDoc to "시사교양"
+        )) {
+            val duplicate = item(label) { original.performClick() }
+            tabletMenuButtons[original] = duplicate
+            body.addView(duplicate)
+        }
+        rail.addView(item("시청기록") { showPhoneWatchHistory() })
+        rail.addView(item("설정") { showTabletSettings() })
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
+        }
+        // 자식들은 WebView 생성 전 한 번만 이동한다.
+        for (child in contentChildren) content.addView(child)
+        mainContainer.addView(rail)
+        mainContainer.addView(content)
+        updatePhoneChrome()
+    }
+
+    private fun showTabletSettings() {
+        val prefs = getSharedPreferences("tv_browser_prefs", MODE_PRIVATE)
+        val keys = arrayOf("auto", "top", "side")
+        val names = arrayOf("자동 (세로: 상단 / 가로: 왼쪽)", "항상 상단", "항상 왼쪽")
+        val selected = keys.indexOf(prefs.getString("tablet_layout", "auto").orEmpty()).coerceAtLeast(0)
+        AlertDialog.Builder(this).setTitle("태블릿 메뉴 배치")
+            .setSingleChoiceItems(names, selected) { dialog, which ->
+                prefs.edit().putString("tablet_layout", keys[which]).apply()
+                dialog.dismiss()
+                syncTabletLayout()
+            }
+            .setNeutralButton("기타 설정") { _, _ -> showTvSettings() }
+            .setNegativeButton("닫기", null)
+            .show()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (isTabletDevice) syncTabletLayout(newConfig)
+    }
+
+    private fun syncTabletLayout(config: Configuration = resources.configuration) {
+        if (!isTabletDevice || isExpandedFullscreen || customView != null || isFinishing || isDestroyed) return
+        val rail = tabletRail ?: return
+        val next = desiredTabletSide(config)
+        rail.layoutParams = rail.layoutParams.apply { width = tabletRailWidth(config) }
+        if (tabletSide == next) {
+            updatePhoneChrome()
+            return
+        }
+        val generation = ++tabletLayoutGeneration
+        val wv = webView
+        val expectedPage = currentMainUrl
+        // 목록에서는 현재 보이는 포스터를 기억하여 레이아웃을 바꾼 후 다시 표시한다.
+        fun applyLayout() {
+            if (generation != tabletLayoutGeneration || isExpandedFullscreen || customView != null || isFinishing || isDestroyed) return
+            if (next != desiredTabletSide()) return
+            tabletSide = next
+            tvSearchOpen = false
+            updatePhoneChrome()
+            clockHandler.removeCallbacks(clockTick)
+            if (tabletSide && foregroundActive) clockTick.run()
+            wv?.post {
+                if (generation != tabletLayoutGeneration || expectedPage != currentMainUrl) return@post
+                val js = """
+                    (function(){
+                        var root=document.documentElement;
+                        if(!root) return;
+                        root.classList.toggle('tvzoa-tablet-side', $next);
+                        root.classList.toggle('tvzoa-phone', !$next);
+                        var anchor=window.__tvzoaTabletAnchor;
+                        window.__tvzoaTabletAnchor=null;
+                        if(!anchor || location.pathname.indexOf('play.php')!==-1) return;
+                        requestAnimationFrame(function(){requestAnimationFrame(function(){
+                            var a=Array.from(document.querySelectorAll('a.card-img-wrap[href*="play.php"]')).find(function(el){return el.href===anchor.href;});
+                            if(a) window.scrollTo(0,Math.max(0,window.scrollY+a.getBoundingClientRect().top-anchor.top));
+                        });});
+                    })();
+                """.trimIndent()
+                wv.evaluateJavascript(js, null)
+            }
+        }
+        if (wv == null || currentMainPageIsPlayer) applyLayout()
+        else wv.evaluateJavascript("""
+            (function(){
+                var a=Array.from(document.querySelectorAll('a.card-img-wrap[href*="play.php"]')).find(function(el){
+                    var r=el.getBoundingClientRect();return r.width>0&&r.height>0&&r.bottom>0&&r.top<window.innerHeight;
+                });
+                window.__tvzoaTabletAnchor=a?{href:a.href,top:a.getBoundingClientRect().top}:null;
+            })();
+        """.trimIndent()) { applyLayout() }
     }
 
     private fun isHomeListUrl(url: String?, firstPageOnly: Boolean = false): Boolean {
@@ -269,9 +455,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun updatePhoneChrome() {
         val showList = !currentMainPageIsPlayer && !isExpandedFullscreen && customView == null
-        topMenuBar.visibility = if (showList) View.VISIBLE else View.GONE
-        topSearchBar.visibility = if (showList) View.VISIBLE else View.GONE
-        phoneHistoryRow?.visibility = if (showList && isHomeListUrl(currentMainUrl)) View.VISIBLE else View.GONE
+        val side = isTabletDevice && tabletSide
+        tabletRail?.visibility = if (showList && side) View.VISIBLE else View.GONE
+        topMenuBar.visibility = if (showList && !side) View.VISIBLE else View.GONE
+        topSearchBar.visibility = if (showList && (!side || tvSearchOpen)) View.VISIBLE else View.GONE
+        phoneHistoryRow?.visibility = if (showList && !side && isHomeListUrl(currentMainUrl)) View.VISIBLE else View.GONE
     }
 
     private fun scrollListToTop() {
@@ -290,6 +478,7 @@ class MainActivity : AppCompatActivity() {
                 posterFocusGeneration++
                 focusCategoryPoster(posterFocusGeneration)
             } else {
+                if (isTabletDevice && tabletSide) tvSearchOpen = false
                 updatePhoneChrome()
                 scrollListToTop()
             }
@@ -572,7 +761,7 @@ class MainActivity : AppCompatActivity() {
     private fun loadSitePage(url: String) {
         // 주소 감지는 앱 시작 및 앱의 목록 메뉴 이동에 한정한다.
         addressCheckPending = true
-        if (isTvDevice()) {
+        if (isTvDevice() || (isTabletDevice && tabletSide)) {
             tvSearchOpen = false
             topSearchBar.visibility = View.GONE
         }
@@ -641,6 +830,10 @@ class MainActivity : AppCompatActivity() {
                 btn.setTextColor(Color.parseColor("#E0E0E0"))
                 btn.setTypeface(null, Typeface.NORMAL)
             }
+            tabletMenuButtons[btn]?.let { copy ->
+                copy.setTextColor(btn.currentTextColor)
+                copy.setTypeface(null, if (btn == selected) Typeface.BOLD else Typeface.NORMAL)
+            }
         }
     }
 
@@ -658,8 +851,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun navigateCategory(url: String) {
         if (!isTvDevice()) {
-            if (webView?.url == url) scrollListToTop()
-            else { phoneListTopPending = true; loadSitePage(url) }
+            if (webView?.url == url) {
+                if (isTabletDevice && tabletSide) { tvSearchOpen = false; updatePhoneChrome() }
+                scrollListToTop()
+            } else { phoneListTopPending = true; loadSitePage(url) }
             return
         }
         pendingPosterFocus = true
@@ -1005,8 +1200,9 @@ class MainActivity : AppCompatActivity() {
                 topMenuBar.visibility = View.GONE
                 topSearchBar.visibility = View.GONE
                 phoneHistoryRow?.visibility = View.GONE
+                tabletRail?.visibility = View.GONE
                 playerControlBar.visibility = View.GONE
-                if (!isTvDevice()) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                if (!isTvDevice() && !isTabletDevice) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 updateScreenAwake()
                 wv.requestFocus()
                 showFullscreenEntryGuide()
@@ -1052,7 +1248,8 @@ class MainActivity : AppCompatActivity() {
         topSearchBar.visibility = View.GONE
         playerControlBar.visibility = if (currentMainPageIsPlayer) View.VISIBLE else View.GONE
         if (!isTvDevice()) updatePhoneChrome()
-        if (!isTvDevice()) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        if (isTabletDevice) syncTabletLayout()
+        if (!isTvDevice() && !isTabletDevice) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         updateScreenAwake()
         wv.evaluateJavascript(js) {
             if (restorePosition) {
@@ -1079,9 +1276,10 @@ class MainActivity : AppCompatActivity() {
             exitExpandedFullscreen(restorePosition)
             return
         }
-        if (!isTvDevice()) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        if (!isTvDevice() && !isTabletDevice) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         updateScreenAwake()
         updatePlayerBarVisibility(currentMainPageIsPlayer)
+        if (isTabletDevice) syncTabletLayout()
         if (restorePosition) {
             if (isTvDevice()) focusFullscreenControl()
             else restorePhoneEpisodeLayout()
@@ -1091,12 +1289,13 @@ class MainActivity : AppCompatActivity() {
     private fun restorePhoneEpisodeLayout() {
         val wv = webView ?: return
         if (isTvDevice() || !currentMainPageIsPlayer) return
+        if (isTabletDevice && tabletSide) { wv.scrollTo(0, 0); return }
         val generation = ++phoneRestoreGeneration
         val expectedPage = currentMainUrl
         fun attempt(index: Int) {
             if (phoneRestoreGeneration != generation || expectedPage != currentMainUrl ||
                 !currentMainPageIsPlayer || isExpandedFullscreen || customView != null) return
-            if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE &&
+            if (!isTabletDevice && resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE &&
                 wv.width > wv.height && index < 5) {
                 wv.postDelayed({ attempt(index + 1) }, 150L)
                 return
@@ -1149,10 +1348,10 @@ class MainActivity : AppCompatActivity() {
                 when {
                     customView != null -> exitNativeCustomView()
                     isExpandedFullscreen -> exitExpandedFullscreen()
-                    isTvDevice() && tvSearchOpen && topSearchBar.visibility == View.VISIBLE -> {
+                    (isTvDevice() || (isTabletDevice && tabletSide)) && tvSearchOpen && topSearchBar.visibility == View.VISIBLE -> {
                         tvSearchOpen = false
                         topSearchBar.visibility = View.GONE
-                        focusSidebar()
+                        if (isTvDevice()) focusSidebar() else updatePhoneChrome()
                     }
                     backToPhoneList() -> Unit
                     webView?.canGoBack() == true -> {
@@ -1818,6 +2017,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 hidePlaybackHud()
                 phoneRestoreGeneration++
+                tabletLayoutGeneration++
                 currentMainUrl = url
                 val isPlayUrl = url?.let { Uri.parse(it).path?.contains("play.php") == true } ?: false
                 currentMainPageIsPlayer = isPlayUrl
@@ -1839,6 +2039,7 @@ class MainActivity : AppCompatActivity() {
                 if (isPlayUrl) { pendingPosterFocus = false; posterFocusGeneration++ }
                 updateScreenAwake()
                 updatePlayerBarVisibility(isPlayUrl)
+                if (isTabletDevice) syncTabletLayout()
                 updatePaginationState(1, 1)
                 topProgressBar.progress = 20
                 topProgressBar.visibility = View.VISIBLE
@@ -1890,7 +2091,7 @@ class MainActivity : AppCompatActivity() {
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                 )
-                if (!isTvDevice()) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                if (!isTvDevice() && !isTabletDevice) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 updateScreenAwake()
                 showFullscreenEntryGuide()
             }
@@ -1903,20 +2104,21 @@ class MainActivity : AppCompatActivity() {
 
     private fun injectCleanerAndAdSkipper(view: WebView?) {
         val tv = isTvDevice()
+        val tabletSideMode = isTabletDevice && tabletSide
         val js = """
             (function() {
                 if (!document.documentElement || !document.body) return;
+                var tvMode = $tv;
+                var tabletSideMode = $tabletSideMode;
+                document.documentElement.classList.toggle('tvzoa-tv', tvMode);
+                document.documentElement.classList.toggle('tvzoa-tablet-side', tabletSideMode);
+                document.documentElement.classList.toggle('tvzoa-phone', !tvMode && !tabletSideMode);
                 if (window.__tvzoaScheduleClean) {
                     // 캐시된 문서로 돌아올 때도 네이티브의 페이지 번호를 다시 동기화한다.
                     window.__tvzoaSentPage=null;window.__tvzoaSentPlayer=null;
                     window.__tvzoaScheduleClean();return;
                 }
                 window.open = function() { return null; };
-                var tvMode = $tv;
-                if (document.documentElement) {
-                    document.documentElement.classList.toggle('tvzoa-tv', tvMode);
-                    document.documentElement.classList.toggle('tvzoa-phone', !tvMode);
-                }
 
                 var styleId = 'tvzoa-clean-ui-style';
                 if (!document.getElementById(styleId) && document.documentElement) {
@@ -1946,8 +2148,11 @@ class MainActivity : AppCompatActivity() {
                         }
                         /* TV 리모컨에 중복 웹 메뉴를 노출하지 않는다. */
                         html.tvzoa-tv #sideCats, html.tvzoa-tv #sideMask,
-                        html.tvzoa-tv .mobile-bottom-menu { display:none !important; }
+                        html.tvzoa-tv .mobile-bottom-menu,
+                        html.tvzoa-tablet-side #sideCats, html.tvzoa-tablet-side #sideMask,
+                        html.tvzoa-tablet-side .mobile-bottom-menu { display:none !important; }
                         html.tvzoa-tv main.tvzoa-list-main,
+                        html.tvzoa-tablet-side main.tvzoa-list-main,
                         html.tvzoa-phone main.tvzoa-list-main {
                             width:100% !important; max-width:none !important;
                             margin:0 auto !important; padding:8px 12px 16px !important;
@@ -1960,7 +2165,8 @@ class MainActivity : AppCompatActivity() {
                             display:grid !important; gap:10px !important; padding:5px !important;
                             width:100% !important; box-sizing:border-box !important;
                         }
-                        html.tvzoa-tv .tvzoa-poster-grid {
+                        html.tvzoa-tv .tvzoa-poster-grid,
+                        html.tvzoa-tablet-side .tvzoa-poster-grid {
                             grid-template-columns:repeat(6,minmax(0,1fr)) !important;
                         }
                         html.tvzoa-phone .tvzoa-poster-grid {
@@ -1978,16 +2184,20 @@ class MainActivity : AppCompatActivity() {
                         html.tvzoa-phone .tvzoa-poster-grid .info {padding:4px !important;}
                         html.tvzoa-phone .tvzoa-poster-grid .info .t {font-size:12px !important;}
                         html.tvzoa-tv.tvzoa-player-page:not(.tvzoa-expanded),
-                        html.tvzoa-tv.tvzoa-player-page:not(.tvzoa-expanded) body {
+                        html.tvzoa-tablet-side.tvzoa-player-page:not(.tvzoa-expanded),
+                        html.tvzoa-tv.tvzoa-player-page:not(.tvzoa-expanded) body,
+                        html.tvzoa-tablet-side.tvzoa-player-page:not(.tvzoa-expanded) body {
                             height:100vh !important;overflow:hidden !important;margin:0 !important;padding:0 !important;
                         }
-                        html.tvzoa-tv.tvzoa-player-page:not(.tvzoa-expanded) main {
+                        html.tvzoa-tv.tvzoa-player-page:not(.tvzoa-expanded) main,
+                        html.tvzoa-tablet-side.tvzoa-player-page:not(.tvzoa-expanded) main {
                             width:100% !important;max-width:none !important;max-height:100vh !important;
                             margin:0 !important;padding:0 !important;overflow:hidden !important;
                         }
                         footer, .footer, #footer,
                         [data-tvzoa-list-heading="1"], [data-tvzoa-pager-hidden="1"],
-                        html.tvzoa-tv.tvzoa-player-page .tvzoa-player-split > p {display:none !important;}
+                        html.tvzoa-tv.tvzoa-player-page .tvzoa-player-split > p,
+                        html.tvzoa-tablet-side.tvzoa-player-page .tvzoa-player-split > p {display:none !important;}
                         html.tvzoa-phone:not(.tvzoa-expanded) .mac-player-container.tvzoa-player-split {
                             display:flex !important;flex-direction:column !important;gap:8px !important;
                             width:100% !important;max-width:none !important;min-height:0 !important;
@@ -2009,21 +2219,26 @@ class MainActivity : AppCompatActivity() {
                         html.tvzoa-phone:not(.tvzoa-expanded) .tvzoa-player-split .mac-episode-grid {
                             max-height:none !important;overflow:visible !important;gap:6px !important;
                         }
-                        html.tvzoa-phone .mac-ep-btn.active {
+                        html.tvzoa-phone .mac-ep-btn.active,
+                        html.tvzoa-tablet-side .mac-ep-btn.active {
                             outline:2px solid #FFD54F !important;outline-offset:-2px !important;
                         }
-                        html.tvzoa-phone #tvzoa-bottom-pager {
+                        html.tvzoa-phone #tvzoa-bottom-pager,
+                        html.tvzoa-tablet-side #tvzoa-bottom-pager {
                             display:grid;grid-template-columns:minmax(40px,1fr) minmax(40px,1fr) minmax(79px,2fr) minmax(40px,1fr) minmax(40px,1fr);
                             gap:5px;align-items:center;margin:10px auto 12px;padding:5px 2px;max-width:440px;
                         }
-                        html.tvzoa-phone #tvzoa-bottom-pager button {
+                        html.tvzoa-phone #tvzoa-bottom-pager button,
+                        html.tvzoa-tablet-side #tvzoa-bottom-pager button {
                             min-width:0;min-height:44px;padding:6px 2px;border:1px solid #454C54;border-radius:7px;
                             background:#2C333A;color:#fff;font-size:20px;line-height:1.2;white-space:nowrap;
                         }
-                        html.tvzoa-phone #tvzoa-bottom-pager button[data-tvzoa-page-role="jump"] {
+                        html.tvzoa-phone #tvzoa-bottom-pager button[data-tvzoa-page-role="jump"],
+                        html.tvzoa-tablet-side #tvzoa-bottom-pager button[data-tvzoa-page-role="jump"] {
                             color:#FFD54F;font-size:15px;font-weight:bold;background:#343B42;
                         }
-                        html.tvzoa-phone #tvzoa-bottom-pager button:disabled {opacity:.35;}
+                        html.tvzoa-phone #tvzoa-bottom-pager button:disabled,
+                        html.tvzoa-tablet-side #tvzoa-bottom-pager button:disabled {opacity:.35;}
                         html.tvzoa-tv #tvzoa-bottom-pager {
                             display:flex;align-items:center;justify-content:center;gap:12px;padding:16px 0 20px;
                         }
@@ -2032,33 +2247,42 @@ class MainActivity : AppCompatActivity() {
                             font-size:16px;padding:10px 16px;min-width:70px;
                         }
                         html.tvzoa-tv #tvzoa-bottom-pager button:disabled {opacity:.45;}
-                        html.tvzoa-tv:not(.tvzoa-expanded) .mac-player-container.tvzoa-player-split {
+                        html.tvzoa-tv:not(.tvzoa-expanded) .mac-player-container.tvzoa-player-split,
+                        html.tvzoa-tablet-side:not(.tvzoa-expanded) .mac-player-container.tvzoa-player-split {
                             display:grid !important;grid-template-columns:minmax(0,7fr) minmax(0,3fr) !important;
                             align-items:start !important;gap:12px !important;
                             width:100% !important;max-width:none !important;margin:0 auto !important;
                             padding:10px !important;box-sizing:border-box !important;
                         }
-                        html.tvzoa-tv:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box {
+                        html.tvzoa-tv:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box,
+                        html.tvzoa-tablet-side:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box {
                             width:100% !important;max-height:calc(100vh - 20px) !important;
                             margin:0 !important;min-width:0 !important;aspect-ratio:16/9 !important;
                             height:auto !important;overflow:hidden !important;
                         }
-                        html.tvzoa-tv:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box video {
+                        html.tvzoa-tv:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box video,
+                        html.tvzoa-tablet-side:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box video,
+                        html.tvzoa-tablet-side:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box iframe {
                             width:100% !important;height:100% !important;max-height:calc(100vh - 20px) !important;
                             object-fit:contain !important;
                         }
-                        html.tvzoa-tv:not(.tvzoa-expanded) .tvzoa-player-split .mac-info-box {
+                        html.tvzoa-tv:not(.tvzoa-expanded) .tvzoa-player-split .mac-info-box,
+                        html.tvzoa-tablet-side:not(.tvzoa-expanded) .tvzoa-player-split .mac-info-box {
                             width:100% !important;max-height:calc(100vh - 20px) !important;
                             min-width:0 !important;overflow:auto !important;padding:10px !important;
                             box-sizing:border-box !important;margin:0 !important;
                         }
-                        html.tvzoa-tv:not(.tvzoa-expanded) .tvzoa-player-split .mac-episode-grid {
+                        html.tvzoa-tv:not(.tvzoa-expanded) .tvzoa-player-split .mac-episode-grid,
+                        html.tvzoa-tablet-side:not(.tvzoa-expanded) .tvzoa-player-split .mac-episode-grid {
                             grid-template-columns:minmax(0,1fr) !important;max-height:none !important;
                             overflow:visible !important;gap:6px !important;padding:4px !important;
                         }
-                        html.tvzoa-tv .tvzoa-player-split .mac-ep-btn {font-size:16px !important;padding:10px !important;}
-                        html.tvzoa-tv .tvzoa-player-split .mac-title {font-size:17px !important;overflow-wrap:anywhere;}
-                        html.tvzoa-tv .tvzoa-player-split > p {grid-column:1/-1;}
+                        html.tvzoa-tv .tvzoa-player-split .mac-ep-btn,
+                        html.tvzoa-tablet-side .tvzoa-player-split .mac-ep-btn {font-size:16px !important;padding:10px !important;}
+                        html.tvzoa-tv .tvzoa-player-split .mac-title,
+                        html.tvzoa-tablet-side .tvzoa-player-split .mac-title {font-size:17px !important;overflow-wrap:anywhere;}
+                        html.tvzoa-tv .tvzoa-player-split > p,
+                        html.tvzoa-tablet-side .tvzoa-player-split > p {grid-column:1/-1;}
                         html.tvzoa-tv video:focus { outline:none !important; box-shadow:none !important; }
                         /* 비콘텐츠 배너·공지·상하단 앱 메뉴만 숨기고, 페이지네이션(<nav>/paging)은 보존 */
                         a:not([href*="play.php"]):not([href*="detail.php"]) img,
