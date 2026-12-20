@@ -778,7 +778,7 @@ class MainActivity : AppCompatActivity() {
             lastPlaybackRate = existing
             val rates = doubleArrayOf(0.75, 1.0, 1.25, 1.5, 2.0)
             val names = rates.map { it.toString().removeSuffix(".0") + "×" }.toTypedArray()
-            val index = rates.indexOf(existing)
+            val index = rates.indexOfFirst { kotlin.math.abs(it - existing) < 0.001 }
             AlertDialog.Builder(this).setTitle("재생 배속")
                 .setSingleChoiceItems(names, index) { dialog, which ->
                     val rate = rates[which]
