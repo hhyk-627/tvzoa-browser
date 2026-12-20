@@ -335,13 +335,63 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // 안내 문구와 키 동작은 동일한 액션 정의를 사용한다.
+    private enum class FullscreenAction(val caption: String, val seconds: Int = 0) {
+        SEEK_BACK("◀", -10),
+        TOGGLE("OK 재생 / 일시정지"),
+        SEEK_FORWARD("▶", 10),
+        GUIDE("▲ 조작 안내"),
+        SPEED("▼ 배속 설정"),
+        EXIT("뒤로가기: 일반화면");
+
+        fun label(): String = when {
+            seconds < 0 -> "$caption ${-seconds}초 뒤로"
+            seconds > 0 -> "$caption ${seconds}초 앞으로"
+            else -> caption
+        }
+    }
+
+    private fun fullscreenActionForKey(key: Int): FullscreenAction? = when (key) {
+        KeyEvent.KEYCODE_DPAD_LEFT -> FullscreenAction.SEEK_BACK
+        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> FullscreenAction.TOGGLE
+        KeyEvent.KEYCODE_DPAD_RIGHT -> FullscreenAction.SEEK_FORWARD
+        KeyEvent.KEYCODE_DPAD_UP -> FullscreenAction.GUIDE
+        KeyEvent.KEYCODE_DPAD_DOWN -> FullscreenAction.SPEED
+        KeyEvent.KEYCODE_BACK -> FullscreenAction.EXIT
+        else -> null
+    }
+
+    private fun fullscreenGuideText(): String {
+        fun line(vararg actions: FullscreenAction) = actions.joinToString("     ") { it.label() }
+        return listOf(
+            line(FullscreenAction.SEEK_BACK, FullscreenAction.TOGGLE, FullscreenAction.SEEK_FORWARD),
+            line(FullscreenAction.GUIDE, FullscreenAction.SPEED, FullscreenAction.EXIT)
+        ).joinToString("\n")
+    }
+
+    private fun showFullscreenEntryGuide() {
+        // 레이아웃 변경 후에도 전체화면인 경우에만 안내를 표시한다.
+        val root = findViewById<ViewGroup>(android.R.id.content) ?: return
+        root.post {
+            if (!isExpandedFullscreen && customView == null) return@post
+            if (speedDialogOpen) return@post
+            if (isTvDevice() || resources.configuration.navigation == Configuration.NAVIGATION_DPAD) showPlaybackHud(guideOnly = true)
+            else showPlaybackHud("전체화면 · 뒤로가기: 일반화면")
+        }
+    }
+
     private fun showPlaybackHud(message: String? = null, guideOnly: Boolean = false) {
         val root = findViewById<ViewGroup>(android.R.id.content) as? FrameLayout ?: return
+        val fullscreen = isExpandedFullscreen || customView != null
+        if (guideOnly && !fullscreen) return
+        if (!guideOnly && message == null) return
         val hud = playbackHud ?: TextView(this).apply {
+            visibility = View.GONE
             setTextColor(Color.WHITE)
             textSize = if (isTvDevice()) 19f else 14f
             gravity = Gravity.CENTER
-            setPadding(dp(18), dp(10), dp(18), dp(10))
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+            setLineSpacing(dp(4).toFloat(), 1.0f)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#D91A1A1A"))
                 cornerRadius = dp(10).toFloat()
@@ -355,15 +405,13 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(26) })
             playbackHud = this
         }
-        val fullscreen = isExpandedFullscreen || customView != null
-        val guide = "◀ 10초 뒤로    OK 재생/정지    ▶ 10초 앞으로    ▲ 안내    ▼ 배속"
-        val speed = "배속 " + lastPlaybackRate.toString().removeSuffix(".0") + "×"
-        hud.text = if (fullscreen) listOfNotNull(message, if (isTvDevice()) guide else null, speed)
-            .joinToString("\n") else message ?: return
+        hud.text = if (guideOnly) fullscreenGuideText() else message ?: return
+        hud.maxWidth = (root.width - dp(32)).takeIf { it > dp(160) }
+            ?: (resources.displayMetrics.widthPixels - dp(32)).coerceAtLeast(dp(160))
         hud.removeCallbacks(hideHud)
         hud.visibility = View.VISIBLE
         hud.bringToFront()
-        hud.postDelayed(hideHud, if (guideOnly) 4500L else 2200L)
+        hud.postDelayed(hideHud, if (guideOnly) 4500L else 1800L)
     }
 
     private fun hidePlaybackHud() {
@@ -974,7 +1022,7 @@ class MainActivity : AppCompatActivity() {
                 if (!isTvDevice()) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 updateScreenAwake()
                 wv.requestFocus()
-                showPlaybackHud("전체화면 · 뒤로가기: 일반화면", guideOnly = true)
+                showFullscreenEntryGuide()
             } else {
                 Toast.makeText(this, "재생 중인 영상 플레이어를 찾지 못했습니다.", Toast.LENGTH_SHORT).show()
             }
@@ -1068,7 +1116,8 @@ class MainActivity : AppCompatActivity() {
         val onPlayer = fullscreen || playerControlBar.visibility == View.VISIBLE
 
         if (speedDialogOpen) return super.dispatchKeyEvent(event)
-        if (key == KeyEvent.KEYCODE_BACK && fullscreen) {
+        val action = if (fullscreen) fullscreenActionForKey(key) else null
+        if (action == FullscreenAction.EXIT) {
             if (event.action == KeyEvent.ACTION_UP) {
                 if (customView != null) exitNativeCustomView() else exitExpandedFullscreen()
             }
@@ -1081,20 +1130,18 @@ class MainActivity : AppCompatActivity() {
                 KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> togglePlayPauseOnPlayer()
                 KeyEvent.KEYCODE_MEDIA_PLAY -> togglePlayPauseOnPlayer(true)
                 KeyEvent.KEYCODE_MEDIA_PAUSE -> togglePlayPauseOnPlayer(false)
-                KeyEvent.KEYCODE_MEDIA_REWIND -> seekVideo(-10)
-                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> seekVideo(10)
+                KeyEvent.KEYCODE_MEDIA_REWIND -> seekVideo(FullscreenAction.SEEK_BACK.seconds)
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> seekVideo(FullscreenAction.SEEK_FORWARD.seconds)
             }
             return true
         }
-        if (fullscreen && key in listOf(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
-                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT,
-                KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN)) {
-            if (down && event.repeatCount == 0) when (key) {
-                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> togglePlayPauseOnPlayer()
-                KeyEvent.KEYCODE_DPAD_LEFT -> seekVideo(-10)
-                KeyEvent.KEYCODE_DPAD_RIGHT -> seekVideo(10)
-                KeyEvent.KEYCODE_DPAD_UP -> showPlaybackHud(guideOnly = true)
-                KeyEvent.KEYCODE_DPAD_DOWN -> showSpeedDialog()
+        if (action != null) {
+            if (down && event.repeatCount == 0) when (action) {
+                FullscreenAction.TOGGLE -> togglePlayPauseOnPlayer()
+                FullscreenAction.SEEK_BACK, FullscreenAction.SEEK_FORWARD -> seekVideo(action.seconds)
+                FullscreenAction.GUIDE -> showPlaybackHud(guideOnly = true)
+                FullscreenAction.SPEED -> showSpeedDialog()
+                FullscreenAction.EXIT -> Unit // 뒤로가기는 ACTION_UP에서 처리
             }
             return true
         }
@@ -1131,7 +1178,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun seekVideo(deltaSeconds: Int) {
         videoCommand("var n = v.currentTime + $deltaSeconds; if (!isFinite(v.duration) || v.duration <= 0) return 'UNAVAILABLE'; v.currentTime = Math.max(0, Math.min(v.duration, n)); return 'OK';") { result ->
-            val label = if (deltaSeconds < 0) "◀ 10초 뒤로" else "▶ 10초 앞으로"
+            val label = (if (deltaSeconds < 0) FullscreenAction.SEEK_BACK else FullscreenAction.SEEK_FORWARD).label()
             showPlaybackHud(if (result == "OK") label else "이 플레이어에서 탐색할 수 없습니다.")
         }
     }
@@ -1705,7 +1752,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 if (!isTvDevice()) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 updateScreenAwake()
-                showPlaybackHud("전체화면 · 뒤로가기: 일반화면", guideOnly = true)
+                showFullscreenEntryGuide()
             }
 
             override fun onHideCustomView() {
