@@ -1931,7 +1931,9 @@ class MainActivity : AppCompatActivity() {
                             else if(r.bottom>p.bottom-4) panel.scrollTop+=r.bottom-p.bottom+4;
                         }
                         window.scrollTo(0,0);
-                    } else target.scrollIntoView({behavior:'auto',block:'nearest',inline:'nearest'});
+                    } else if (!window.__tvzoaRevealPosterCard || !window.__tvzoaRevealPosterCard(target)) {
+                        target.scrollIntoView({behavior:'auto',block:'nearest',inline:'nearest'});
+                    }
                     return document.activeElement === target ? 'OK' : 'NO_ITEM';
                 }
                 return 'NO_ITEM';
@@ -3241,6 +3243,28 @@ class MainActivity : AppCompatActivity() {
                     return r.width > 10 && r.height > 10 && c.display !== 'none' && c.visibility !== 'hidden' && c.opacity !== '0';
                 }
 
+                // 포커스는 이미지 링크에 유지하되 전체 카드(작품명/날짜) 기준으로 필요한 만큼만 이동한다.
+                function revealPosterCard(el) {
+                    if(!el || !el.matches('a.card-img-wrap[href*="play.php"]') ||
+                        !document.documentElement.matches('.tvzoa-tv,.tvzoa-tablet-side')) return false;
+                    var card=el.closest('.card')||el;
+                    var r=card.getBoundingClientRect(), h=window.innerHeight||document.documentElement.clientHeight;
+                    if(!h || r.width<=0 || r.height<=0) return false;
+                    var top=r.top, bottom=r.bottom, margin=20;
+                    var info=card.querySelector('.info');
+                    if(info){
+                        var ir=info.getBoundingClientRect();
+                        bottom=Math.max(bottom,ir.bottom);
+                    }
+                    // 낮은 가로 화면에서는 카드 전체보다 제목/날짜가 보이는 쪽을 우선한다.
+                    if(bottom-top>h-2*margin){
+                        if(bottom>h-margin || bottom<margin) window.scrollBy(0,bottom-h+margin);
+                    }else if(top<margin) window.scrollBy(0,top-margin);
+                    else if(bottom>h-margin) window.scrollBy(0,bottom-h+margin);
+                    return true;
+                }
+                window.__tvzoaRevealPosterCard=revealPosterCard;
+
                 function revealTvItem(el) {
                     if (el.matches('.mac-ep-btn')) {
                         var panel=el.closest('.mac-info-box');
@@ -3255,9 +3279,9 @@ class MainActivity : AppCompatActivity() {
                         if(grid && !tvzoaSearchPage() && grid===document.querySelector('.tvzoa-poster-grid')){
                             var cols=getComputedStyle(grid).gridTemplateColumns.trim().split(/\s+/).length||1;
                             var all=Array.from(grid.querySelectorAll('a.card-img-wrap[href*="play.php"]'));
-                            if(all.indexOf(el)>=0&&all.indexOf(el)<cols){window.scrollTo(0,0);return;}
+                            if(all.indexOf(el)>=0&&all.indexOf(el)<cols){window.scrollTo(0,0);revealPosterCard(el);return;}
                         }
-                        el.scrollIntoView({behavior:'auto',block:'nearest',inline:'nearest'});
+                        if(!revealPosterCard(el)) el.scrollIntoView({behavior:'auto',block:'nearest',inline:'nearest'});
                     }
                 }
                 function focusTvItem(el) {
@@ -3744,6 +3768,13 @@ class MainActivity : AppCompatActivity() {
                         }
                     });
 
+                    // 태블릿 TV 모드의 기존 키 이동/터치 레이아웃은 유지하고 포스터 포커스 시에만 잘림을 보정한다.
+                    if(!tvMode && $tablet){
+                        document.addEventListener('focusin',function(e){
+                            if(document.documentElement.classList.contains('tvzoa-tablet-side'))
+                                revealPosterCard(e.target);
+                        },true);
+                    }
                     if (tvMode) {
                         // Episode button은 div이므로 리모컨 OK를 한 번만 전달하고 원래 onclick을 보존한다.
                         document.addEventListener('click', function(e) {
