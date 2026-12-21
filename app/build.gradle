@@ -3,6 +3,9 @@ plugins {
     id 'org.jetbrains.kotlin.android'
 }
 
+// Actions builds track the build number; standalone builds keep the current baseline.
+def tvzoaBuildNumber = Math.max(39, (System.getenv("GITHUB_RUN_NUMBER") ?: "39").toInteger())
+
 android {
     namespace 'com.simple.tvbrowser'
     compileSdk 34
@@ -11,8 +14,8 @@ android {
         applicationId "com.simple.tvbrowser"
         minSdk 24
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode tvzoaBuildNumber
+        versionName "1.0.${tvzoaBuildNumber}"
     }
 
     buildTypes {
