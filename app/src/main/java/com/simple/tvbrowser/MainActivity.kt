@@ -1222,7 +1222,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // 화면을 재로딩하지 않고, TV/태블릿 왼쪽 목록의 첫 정리 프레임만 원본 화면 위에서 가린다.
+    // 화면을 재로딩하지 않고, 모든 기기의 목록 첫 정리 프레임만 원본 화면 위에서 가린다.
     // WebView 자체는 계속 표시/로딩되므로 이미지를 기다리거나 캐시를 변경하지 않는다.
     private fun beginListGate(generation: Long) {
         val gate = listGate ?: View(this).apply {
@@ -1265,33 +1265,42 @@ class MainActivity : AppCompatActivity() {
     private fun cleanVisiblePage(view: WebView?, url: String?) {
         val wv = view ?: return
         val generation = pageGeneration
-        val sidePage = isTvDevice() || (isTabletDevice && tabletSide)
-        if (!sidePage && !currentMainPageIsPlayer) {
-            injectCleanerAndAdSkipper(wv)
-            return
-        }
         if (url != currentMainUrl || listReadyGeneration == generation || cleanInFlightGeneration == generation) return
+        val mobileList = !isTvDevice() && !currentMainPageIsPlayer
+        // 느린 연결에서 기존 6초 안전 타임아웃이 먼저 끝났다면 새 목록의 첫 프레임만 다시 가린다.
+        // TV와 재생 페이지는 기존 가림/해제 경로를 유지한다.
+        if (mobileList && listGate?.visibility != View.VISIBLE) beginListGate(generation)
         cleanInFlightGeneration = generation
         fun finish() {
             cleanInFlightGeneration = -1L
         }
         fun attempt(index: Int) {
             if (generation != pageGeneration || url != currentMainUrl) return
-            injectCleanerAndAdSkipper(wv) { ready ->
-                if (generation != pageGeneration || url != currentMainUrl) return@injectCleanerAndAdSkipper
-                if (!ready) {
-                    if (index < 60) wv.postDelayed({ attempt(index+1) }, 80L)
-                    else finish()
-                    return@injectCleanerAndAdSkipper
-                }
-                finish()
-                if (listReadyGeneration == generation) return@injectCleanerAndAdSkipper
-                listReadyGeneration = generation
-                if (currentMainPageIsPlayer) settleFirePlayerViewport()
-                if (!currentMainPageIsPlayer && isTvDevice() && pendingPosterFocus)
-                    focusCategoryPoster(posterFocusGeneration, onFinished = { revealCleanList(wv, generation) })
-                else revealCleanList(wv, generation)
+            fun retry() {
+                if (index < 60) wv.postDelayed({ attempt(index + 1) }, 80L)
+                else finish()
             }
+            fun inject() {
+                injectCleanerAndAdSkipper(wv) { ready ->
+                    if (generation != pageGeneration || url != currentMainUrl) return@injectCleanerAndAdSkipper
+                    if (!ready) { retry(); return@injectCleanerAndAdSkipper }
+                    finish()
+                    if (listReadyGeneration == generation) return@injectCleanerAndAdSkipper
+                    listReadyGeneration = generation
+                    if (currentMainPageIsPlayer) settleFirePlayerViewport()
+                    if (!currentMainPageIsPlayer && isTvDevice() && pendingPosterFocus)
+                        focusCategoryPoster(posterFocusGeneration, onFinished = { revealCleanList(wv, generation) })
+                    else revealCleanList(wv, generation)
+                }
+            }
+            // 휴대폰/태블릿의 느린 목록 로딩 중에는 큰 정리 스크립트를 반복 전송하지 않는다.
+            // 포스터 HTML 또는 파싱 완료(검색 결과 없음 포함)만 확인하고 이미지 로딩은 기다리지 않는다.
+            if (mobileList) {
+                wv.evaluateJavascript("!!(document.body && (document.readyState !== 'loading' || document.querySelector('.card-img-wrap[href*=\"play.php\"]')))") { ready ->
+                    if (generation != pageGeneration || url != currentMainUrl) return@evaluateJavascript
+                    if (ready == "true") inject() else retry()
+                }
+            } else inject()
         }
         attempt(0)
     }
@@ -2573,8 +2582,8 @@ class MainActivity : AppCompatActivity() {
                 updatePaginationState(1, 1)
                 topProgressBar.progress = 20
                 topProgressBar.visibility = View.VISIBLE
-                if (isPlayUrl || isTvDevice() || (isTabletDevice && tabletSide)) beginListGate(pageGeneration)
-                else endListGate(pageGeneration)
+                // 스마트폰/태블릿 상단 메뉴도 TV처럼 정리 전 원본 웹 메뉴를 노출하지 않는다.
+                beginListGate(pageGeneration)
             }
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: android.webkit.WebResourceError?) {
@@ -2590,7 +2599,7 @@ class MainActivity : AppCompatActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 if (url != null && isCurrentSite(Uri.parse(url))) addressCheckPending = false
-                if ((currentMainPageIsPlayer || isTvDevice() || (isTabletDevice && tabletSide)) && url != currentMainUrl) return
+                if (url != currentMainUrl) return
                 topProgressBar.visibility = View.GONE
                 cleanVisiblePage(view, url)
                 if (currentMainPageIsPlayer) restoreHistoryEpisode()
@@ -3168,22 +3177,17 @@ class MainActivity : AppCompatActivity() {
                 // 최초 HTML의 구조만 기다린다. 영상/이미지 준비 상태는 기다리지 않는다.
                 var player=location.pathname.indexOf('play.php')!==-1;
                 var firePlayer=$fire && player;
-                if ((player || tvMode || tabletSideMode) && document.readyState==='loading') {
+                if (document.readyState==='loading') {
                     if (player ? !(document.querySelector('.mac-player-container .mac-player-box') &&
                         document.querySelector('.mac-player-container .mac-info-box .mac-episode-grid .mac-ep-btn')) :
                         !document.querySelector('.card-img-wrap[href*="play.php"]')) return 'WAIT';
                 }
                 if (window.__tvzoaScheduleClean) {
-                    // 같은 문서는 두 WebView 콜백에서 중복으로 전체 정리하지 않는다.
-                    if (player || tvMode || tabletSideMode) {
-                        if (window.__tvzoaPageGeneration!==pageGeneration) {
-                            window.__tvzoaPageGeneration=pageGeneration;
-                            window.__tvzoaSentPage=null;window.__tvzoaSentPlayer=null;
-                            if (window.__tvzoaCleanNow) window.__tvzoaCleanNow();
-                        }
-                    } else {
+                    // 뒤로가기 캐시 포함: 새 page generation만 동기 정리한 뒤 가림을 해제한다.
+                    if (window.__tvzoaPageGeneration!==pageGeneration) {
+                        window.__tvzoaPageGeneration=pageGeneration;
                         window.__tvzoaSentPage=null;window.__tvzoaSentPlayer=null;
-                        window.__tvzoaScheduleClean();
+                        if (window.__tvzoaCleanNow) window.__tvzoaCleanNow();
                     }
                     return 'READY';
                 }
@@ -3847,6 +3851,7 @@ class MainActivity : AppCompatActivity() {
                     var playerStructure='.mac-player-container,.mac-player-box,.mac-info-box,.mac-episode-grid,.mac-ep-btn,#mac-video';
                     var observer = new MutationObserver(function(records) {
                         var isPlayer=location.pathname.indexOf('play.php')!==-1, full=false, playerChanged=false;
+                        var touchedForms=!isPlayer&&!tvMode?new Set():null;
                         records.forEach(function(r){
                             var node=r.target.nodeType===1?r.target:r.target.parentElement;
                             if(!node||node.closest('#tvzoa-bottom-pager'))return;
@@ -3861,6 +3866,16 @@ class MainActivity : AppCompatActivity() {
                                     if(n.matches(tvzoaHeadingSelector))tvzoaHideListHeading(n);
                                     n.querySelectorAll(tvzoaHeadingSelector).forEach(tvzoaHideListHeading);
                                 });
+                                // 휴대폰/태블릿 목록에서 파싱 뒤 추가되는 중복 검색폼도 전체 재정리 타이머를 기다리지 않는다.
+                                if(touchedForms){
+                                    var parentForm=node.closest('form.filter-bar');
+                                    if(parentForm)touchedForms.add(parentForm);
+                                    changed.forEach(function(n){
+                                        if(n.nodeType!==1 || !n.isConnected)return;
+                                        if(n.matches('form.filter-bar'))touchedForms.add(n);
+                                        n.querySelectorAll('form.filter-bar').forEach(function(f){touchedForms.add(f);});
+                                    });
+                                }
                                 if(r.type==='characterData')return;
                                 if(changed.length&&changed.every(function(n){return n.nodeType===1&&n.id==='tvzoa-bottom-pager';}))return;
                                 if((tvMode||document.documentElement.classList.contains('tvzoa-tablet-side'))&&
@@ -3883,6 +3898,7 @@ class MainActivity : AppCompatActivity() {
                             if(node.closest('.mac-player-container'))return;
                             if(changed.some(function(n){return n.nodeType===1;}))full=true;
                         });
+                        if(touchedForms)touchedForms.forEach(function(f){if(document.documentElement.contains(f))tvzoaUpdateSearchForm(f,true);});
                         if(full)scheduleClean();
                         else if(playerChanged)schedulePlayerRefresh();
                     });
