@@ -112,6 +112,8 @@ class MainActivity : AppCompatActivity() {
     private var phoneRestoreGeneration = 0
     private var tvHistoryMenu: Button? = null
     private var tvSettingsMenu: Button? = null
+    private var tvExitMenu: Button? = null
+    private var explicitExitRequested = false
     private var tvClock: LinearLayout? = null
     private var clockTime: TextView? = null
     private var clockDate: TextView? = null
@@ -248,6 +250,14 @@ class MainActivity : AppCompatActivity() {
         endListGate(pageGeneration)
         earlyStyleHandler?.remove()
         earlyStyleHandler = null
+        if (explicitExitRequested) {
+            val wv = webView
+            webView = null
+            if (wv != null) {
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.destroy()
+            }
+        }
         super.onDestroy()
     }
 
@@ -360,6 +370,9 @@ class MainActivity : AppCompatActivity() {
             )
 
             setupWebView(wv)
+            if (isFireTv()) wv.addOnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
+                if (r-l != oldR-oldL || b-t != oldB-oldT) refreshFirePlayerViewport()
+            }
             loadSitePage(getSavedUrl())
 
             highlightMenu(btnMenuAll)
@@ -374,6 +387,39 @@ class MainActivity : AppCompatActivity() {
     private fun isTvDevice(): Boolean {
         val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager
         return uiModeManager?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+    }
+
+    // Fire OS WebView의 영상/viewport 호환 경로. 정상 Android TV와 휴대폰은 기존 경로 유지.
+    private fun isFireTv(): Boolean = isTvDevice() &&
+        (android.os.Build.MANUFACTURER.equals("Amazon", ignoreCase = true) ||
+            android.os.Build.MODEL.startsWith("AFT", ignoreCase = true))
+
+    private fun refreshFirePlayerViewport() {
+        if (!isFireTv() || !currentMainPageIsPlayer || customView != null || isFinishing || isDestroyed) return
+        val wv = webView ?: return
+        if (wv.width <= 0 || wv.height <= 0) return
+        val generation = pageGeneration
+        wv.evaluateJavascript("window.__tvzoaFireResize && window.__tvzoaFireResize(${wv.width},${wv.height});") {
+            if (generation == pageGeneration && currentMainPageIsPlayer && customView == null)
+                wv.postInvalidateOnAnimation()
+        }
+    }
+
+    private fun showExitDialog() {
+        val dialog = AlertDialog.Builder(this).setTitle("앱 종료")
+            .setMessage("앱을 종료하시겠습니까?")
+            .setNegativeButton("취소", null)
+            .setPositiveButton("종료") { _, _ ->
+                // 종료만 수행한다. 시청기록/설정/캐시는 그대로 보존한다.
+                explicitExitRequested = true
+                webView?.stopLoading()
+                webView?.onPause()
+                finish()
+            }.create()
+        dialog.setOnShowListener {
+            dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).requestFocus()
+        }
+        dialog.show()
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density + 0.5f).toInt()
@@ -493,6 +539,7 @@ class MainActivity : AppCompatActivity() {
         }
         rail.addView(item("시청기록") { showWatchHistory() })
         rail.addView(item("설정") { showTabletSettings() })
+        rail.addView(item("앱 종료") { showExitDialog() })
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
@@ -684,9 +731,11 @@ class MainActivity : AppCompatActivity() {
         }
         val history = utility("시청기록") { showWatchHistory() }
         val settings = utility("설정") { showTvSettings() }
+        val exit = utility("앱 종료") { showExitDialog() }
         tvHistoryMenu = history
         tvSettingsMenu = settings
-        val menus = listOf(searchMenu, btnMenuAll, btnMenuMovie, btnMenuDrama, btnMenuEnt, btnMenuDoc, history, settings)
+        tvExitMenu = exit
+        val menus = listOf(searchMenu, btnMenuAll, btnMenuMovie, btnMenuDrama, btnMenuEnt, btnMenuDoc, history, settings, exit)
         for ((index, button) in menus.withIndex()) {
             button.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply {
                 bottomMargin = dp(2)
@@ -698,7 +747,7 @@ class MainActivity : AppCompatActivity() {
             button.nextFocusDownId = menus[(index + 1).coerceAtMost(menus.lastIndex)].id
             button.nextFocusLeftId = button.id
             button.nextFocusRightId = webViewContainer.id
-            if (button == history || button == settings) topMenuBar.addView(button) else railBody.addView(button)
+            if (button == history || button == settings || button == exit) topMenuBar.addView(button) else railBody.addView(button)
         }
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1213,6 +1262,7 @@ class MainActivity : AppCompatActivity() {
                 finish()
                 if (listReadyGeneration == generation) return@injectCleanerAndAdSkipper
                 listReadyGeneration = generation
+                if (currentMainPageIsPlayer) refreshFirePlayerViewport()
                 if (!currentMainPageIsPlayer && isTvDevice() && pendingPosterFocus)
                     focusCategoryPoster(posterFocusGeneration, onFinished = { revealCleanList(wv, generation) })
                 else revealCleanList(wv, generation)
@@ -1485,6 +1535,7 @@ class MainActivity : AppCompatActivity() {
     private fun enterExpandedFullscreen() {
         val wv = webView ?: return
         val tv = isTvDevice()
+        val fire = isFireTv()
         val js = """
             (function() {
                 var target = document.querySelector('#mac-video');
@@ -1530,6 +1581,13 @@ class MainActivity : AppCompatActivity() {
 
                 document.documentElement.style.setProperty('overflow', 'hidden', 'important');
                 document.body.style.setProperty('overflow', 'hidden', 'important');
+                if ($fire && window.__tvzoaFireResize) {
+                    // 고정 위치 영상이 이전 플레이어의 clip/transform에 갇히지 않게 한다.
+                    for(var p=target.parentElement;p && p!==document.body;p=p.parentElement)
+                        p.classList.add('tvzoa-fire-full-parent');
+                    window.scrollTo(0,0);
+                    window.__tvzoaFireResize();
+                }
                 return 'EXPANDED';
             })();
         """.trimIndent()
@@ -1544,6 +1602,7 @@ class MainActivity : AppCompatActivity() {
                 phoneHistoryRow?.visibility = View.GONE
                 tabletRail?.visibility = View.GONE
                 playerControlBar.visibility = View.GONE
+                if (fire) wv.post { refreshFirePlayerViewport() }
                 if (!isTvDevice() && !isTabletDevice) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 syncFullscreenBars()
                 updateScreenAwake()
@@ -1571,6 +1630,8 @@ class MainActivity : AppCompatActivity() {
                     window.__tvzoaFullscreenTarget = null;
                 }
                 document.documentElement.classList.remove('tvzoa-expanded');
+                document.querySelectorAll('.tvzoa-fire-full-parent').forEach(function(p){p.classList.remove('tvzoa-fire-full-parent');});
+                if(window.__tvzoaFireResize) window.__tvzoaFireResize();
                 document.documentElement.style.removeProperty('overflow');
                 document.body.style.removeProperty('overflow');
                 if(document.activeElement && document.activeElement.blur) document.activeElement.blur();
@@ -1597,6 +1658,7 @@ class MainActivity : AppCompatActivity() {
         syncFullscreenBars()
         updateScreenAwake()
         wv.evaluateJavascript(js) {
+            if (isFireTv()) wv.post { refreshFirePlayerViewport() }
             if (restorePosition) {
                 if (isTvDevice()) wv.post {
                     wv.scrollTo(0, 0)
@@ -1626,6 +1688,7 @@ class MainActivity : AppCompatActivity() {
         syncFullscreenBars()
         updateScreenAwake()
         updatePlayerBarVisibility(currentMainPageIsPlayer)
+        if (isFireTv()) webView?.post { refreshFirePlayerViewport() }
         if (isTabletDevice) syncTabletLayout()
         if (restorePosition) {
             if (isTvDevice()) focusFullscreenControl()
@@ -1767,7 +1830,7 @@ class MainActivity : AppCompatActivity() {
                 btnVideoFullscreen.requestFocus()
                 return true
             }
-            val rail: List<View?> = listOf(tvSearchMenu, btnMenuAll, btnMenuMovie, btnMenuDrama, btnMenuEnt, btnMenuDoc, tvHistoryMenu, tvSettingsMenu)
+            val rail: List<View?> = listOf(tvSearchMenu, btnMenuAll, btnMenuMovie, btnMenuDrama, btnMenuEnt, btnMenuDoc, tvHistoryMenu, tvSettingsMenu, tvExitMenu)
             if (focused in rail && key in listOf(KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN)) {
                 pendingPosterFocus = false
                 posterFocusGeneration++
@@ -2531,6 +2594,12 @@ class MainActivity : AppCompatActivity() {
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                 )
+                if (isFireTv()) fullscreenContainer.post {
+                    if (customView === view) {
+                        view?.requestLayout()
+                        view?.postInvalidateOnAnimation()
+                    }
+                }
                 if (!isTvDevice() && !isTabletDevice) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 syncFullscreenBars()
                 updateScreenAwake()
@@ -2712,6 +2781,71 @@ class MainActivity : AppCompatActivity() {
                         html.tvzoa-tablet-side .tvzoa-player-split .mac-title {font-size:17px !important;overflow-wrap:anywhere;}
                         html.tvzoa-tv .tvzoa-player-split > p,
                         html.tvzoa-tablet-side .tvzoa-player-split > p {grid-column:1/-1;}
+                        /* Fire OS: grid/vw 대신 실제 WebView 크기에 맞춘 flex 및 고정 회차 행. */
+                        html.tvzoa-tv.tvzoa-player-page.tvzoa-fire-player:not(.tvzoa-expanded),
+                        html.tvzoa-tv.tvzoa-player-page.tvzoa-fire-player:not(.tvzoa-expanded) body,
+                        html.tvzoa-tv.tvzoa-player-page.tvzoa-fire-player:not(.tvzoa-expanded) main {
+                            width:var(--tvzoa-fire-w,100%) !important;max-width:100% !important;
+                            height:var(--tvzoa-fire-h,100%) !important;max-height:none !important;
+                            box-sizing:border-box !important;margin:0 !important;padding:0 !important;
+                            -webkit-text-size-adjust:100% !important;text-size-adjust:100% !important;
+                        }
+                        html.tvzoa-tv.tvzoa-fire-player:not(.tvzoa-expanded) main {
+                            overflow:visible !important;transform:none !important;
+                        }
+                        html.tvzoa-tv.tvzoa-fire-player:not(.tvzoa-expanded) .mac-player-container.tvzoa-player-split {
+                            display:flex !important;flex-direction:row !important;flex-wrap:nowrap !important;
+                            gap:0 !important;align-items:flex-start !important;justify-content:flex-start !important;
+                            width:100% !important;max-width:100% !important;min-width:0 !important;
+                            margin:0 !important;padding:10px !important;box-sizing:border-box !important;
+                            overflow:visible !important;border:0 !important;transform:none !important;
+                        }
+                        html.tvzoa-tv.tvzoa-fire-player:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box {
+                            flex:0 0 auto !important;width:var(--tvzoa-fire-video-w,68%) !important;
+                            max-width:100% !important;min-width:0 !important;
+                            height:var(--tvzoa-fire-video-h,56vh) !important;min-height:0 !important;max-height:none !important;
+                            margin:0 12px 0 0 !important;padding:0 !important;border:0 !important;
+                            box-sizing:border-box !important;position:relative !important;aspect-ratio:auto !important;
+                            overflow:visible !important;border-radius:0 !important;transform:none !important;
+                            clip-path:none !important;filter:none !important;contain:none !important;
+                        }
+                        html.tvzoa-tv.tvzoa-fire-player:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box video,
+                        html.tvzoa-tv.tvzoa-fire-player:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box iframe {
+                            display:block !important;width:100% !important;height:100% !important;
+                            min-width:0 !important;min-height:0 !important;max-width:100% !important;max-height:100% !important;
+                            object-fit:contain !important;object-position:50% 50% !important;
+                            position:absolute !important;top:0 !important;left:0 !important;right:auto !important;bottom:auto !important;
+                            margin:0 !important;padding:0 !important;border:0 !important;border-radius:0 !important;
+                            transform:none !important;clip-path:none !important;filter:none !important;
+                        }
+                        html.tvzoa-tv.tvzoa-fire-player:not(.tvzoa-expanded) .tvzoa-player-split .mac-info-box {
+                            flex:0 0 auto !important;width:var(--tvzoa-fire-list-w,calc(32% - 12px)) !important;
+                            max-width:100% !important;min-width:0 !important;
+                            height:var(--tvzoa-fire-list-h,calc(100vh - 20px)) !important;max-height:none !important;
+                            box-sizing:border-box !important;overflow-x:hidden !important;overflow-y:auto !important;
+                            margin:0 !important;scrollbar-gutter:auto !important;
+                        }
+                        html.tvzoa-tv.tvzoa-fire-player:not(.tvzoa-expanded) .tvzoa-player-split .mac-episode-grid {
+                            display:block !important;width:100% !important;max-width:100% !important;box-sizing:border-box !important;
+                            height:auto !important;max-height:none !important;overflow:visible !important;
+                        }
+                        html.tvzoa-tv.tvzoa-fire-player:not(.tvzoa-expanded) .tvzoa-player-split .mac-ep-btn {
+                            display:flex !important;align-items:center !important;justify-content:center !important;
+                            width:100% !important;max-width:100% !important;min-width:0 !important;
+                            height:44px !important;min-height:44px !important;max-height:44px !important;
+                            box-sizing:border-box !important;margin:0 0 6px !important;padding:6px !important;
+                            font-size:16px !important;line-height:1.2 !important;white-space:nowrap !important;
+                        }
+                        html.tvzoa-fire-player.tvzoa-expanded,html.tvzoa-fire-player.tvzoa-expanded body {
+                            width:100% !important;height:100% !important;margin:0 !important;padding:0 !important;
+                            overflow:hidden !important;background:#000 !important;
+                        }
+                        html.tvzoa-fire-player.tvzoa-expanded .tvzoa-fire-full-parent {
+                            position:static !important;z-index:auto !important;overflow:visible !important;
+                            transform:none !important;perspective:none !important;filter:none !important;
+                            contain:none !important;clip-path:none !important;border-radius:0 !important;
+                            will-change:auto !important;
+                        }
                         html.tvzoa-tv video:focus { outline:none !important; box-shadow:none !important; }
                         /* 비콘텐츠 배너·공지·상하단 앱 메뉴만 숨기고, 페이지네이션(<nav>/paging)은 보존 */
                         a:not([href*="play.php"]):not([href*="detail.php"]) img,
@@ -2973,6 +3107,9 @@ class MainActivity : AppCompatActivity() {
         val tv = isTvDevice()
         val tabletSideMode = isTabletDevice && tabletSide
         val tablet = isTabletDevice
+        val fire = isFireTv()
+        val nativeWidth = view?.width ?: 0
+        val nativeHeight = view?.height ?: 0
         val js = """
             (function() {
                 if (!document.documentElement || !document.body) return 'WAIT';
@@ -2988,6 +3125,7 @@ class MainActivity : AppCompatActivity() {
                 document.documentElement.classList.toggle('tvzoa-search-page',tvzoaSearchPage());
                 // 최초 HTML의 구조만 기다린다. 영상/이미지 준비 상태는 기다리지 않는다.
                 var player=location.pathname.indexOf('play.php')!==-1;
+                var firePlayer=$fire && player;
                 if ((player || tvMode || tabletSideMode) && document.readyState==='loading') {
                     if (player ? !(document.querySelector('.mac-player-container .mac-player-box') &&
                         document.querySelector('.mac-player-container .mac-info-box .mac-episode-grid .mac-ep-btn')) :
@@ -3190,6 +3328,60 @@ class MainActivity : AppCompatActivity() {
                     configurePlayerLayout();
                 }
 
+                function configureFirePlayer() {
+                    if(!firePlayer) return;
+                    var root=document.documentElement;
+                    root.classList.add('tvzoa-fire-player');
+                    if (!window.__tvzoaFireResize) {
+                        // 사이트 viewport/텍스트 확대가 영상과 회차 영역을 화면 밖으로 밀지 않게 한다.
+                        var viewport=document.querySelector('meta[name="viewport"]');
+                        if(!viewport && document.head){viewport=document.createElement('meta');viewport.name='viewport';document.head.appendChild(viewport);}
+                        if(viewport) viewport.setAttribute('content','width=device-width, initial-scale=1');
+                        var physicalWidth=0,physicalHeight=0;
+                        function px(name,value){
+                            var v=Math.max(1,Math.floor(value))+'px';
+                            if(root.style.getPropertyValue(name)!==v) root.style.setProperty(name,v);
+                        }
+                        window.__tvzoaFireResize=function(w,h){
+                            if(location.pathname.indexOf('play.php')===-1) return;
+                            if(w>0 && h>0){physicalWidth=w;physicalHeight=h;}
+                            var ratio=window.devicePixelRatio||1;
+                            var width=Math.floor(physicalWidth>0 ? physicalWidth/ratio : (root.clientWidth||window.innerWidth));
+                            var height=Math.floor(physicalHeight>0 ? physicalHeight/ratio : window.innerHeight);
+                            if(width<100||height<100) return;
+                            if(root.classList.contains('tvzoa-expanded')){
+                                var video=window.__tvzoaFullscreenTarget;
+                                if(!video || !document.documentElement.contains(video)) return;
+                                var style=video.style;
+                                [['width',width+'px'],['height',height+'px'],['max-width',width+'px'],['max-height',height+'px'],
+                                ['min-width','0'],['min-height','0'],['object-fit','contain'],['object-position','50% 50%'],
+                                ['box-sizing','border-box'],['transform','none'],['border-radius','0'],['clip-path','none'],
+                                ['right','auto'],['bottom','auto']].forEach(function(pair){
+                                    if(style.getPropertyValue(pair[0])!==pair[1] || style.getPropertyPriority(pair[0])!=='important')
+                                        style.setProperty(pair[0],pair[1],'important');
+                                });
+                                return;
+                            }
+                            var available=Math.max(2,width-32), videoWidth=Math.floor(available*0.70);
+                            px('--tvzoa-fire-w',width);px('--tvzoa-fire-h',height);
+                            px('--tvzoa-fire-video-w',videoWidth);
+                            px('--tvzoa-fire-video-h',Math.min(videoWidth*9/16,height-20));
+                            px('--tvzoa-fire-list-w',available-videoWidth);
+                            px('--tvzoa-fire-list-h',height-20);
+                        };
+                        var resizePending=false;
+                        function resizeSoon(){
+                            if(resizePending)return;
+                            resizePending=true;
+                            requestAnimationFrame(function(){resizePending=false;window.__tvzoaFireResize();});
+                        }
+                        window.addEventListener('resize',resizeSoon);
+                        // 버퍼링 중 매 프레임 정리하지 않고 새 영상의 메타데이터가 준비된 시점만 재확인.
+                        document.addEventListener('loadedmetadata',resizeSoon,true);
+                        window.__tvzoaFireResize($nativeWidth,$nativeHeight);
+                    } else window.__tvzoaFireResize();
+                }
+
                 function configurePlayerLayout() {
                     document.documentElement.classList.toggle('tvzoa-player-page',location.pathname.indexOf('play.php')!==-1);
                     var playerContainer=document.querySelector('.mac-player-container');
@@ -3197,6 +3389,7 @@ class MainActivity : AppCompatActivity() {
                         playerContainer.querySelector('.mac-info-box .mac-episode-grid')) {
                         playerContainer.classList.add('tvzoa-player-split');
                     }
+                    configureFirePlayer();
                     if (tvMode) {
                         var episodes=document.querySelectorAll('.mac-ep-btn');
                         for (var ei=0; ei<episodes.length; ei++) {
