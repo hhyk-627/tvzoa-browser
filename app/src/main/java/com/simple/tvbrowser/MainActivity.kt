@@ -128,6 +128,8 @@ class MainActivity : AppCompatActivity() {
     private var fireViewportScale = 0f
     private var fireViewportRefreshSerial = 0
     private var explicitExitRequested = false
+    private val appUpdater = lazy { TvzoaUpdater(this, isTvDevice() || (isTabletDevice && tabletSide)) }
+    private var updateDialog: AlertDialog? = null
     private var tvClock: LinearLayout? = null
     private var clockTime: TextView? = null
     private var clockDate: TextView? = null
@@ -257,7 +259,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStop() {
+        if (appUpdater.isInitialized()) appUpdater.value.onStop()
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        updateDialog?.dismiss()
+        if (appUpdater.isInitialized()) appUpdater.value.close()
         cancelTvSeek()
         hidePlaybackHud()
         clockHandler.removeCallbacks(clockTick)
@@ -489,16 +498,16 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showWatchHistory() }
         }
         row.addView(history, LinearLayout.LayoutParams(-2, dp(40)))
-        if (isTabletDevice) {
+        run {
             val settings = Button(this).apply {
-                text = "⚙ 설정"
+                text = "설정"
                 textSize = 14f
                 setTextColor(Color.parseColor("#FFD54F"))
                 minHeight = 0
                 minimumHeight = 0
                 setPadding(dp(12), 0, dp(12), 0)
                 background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#333333"))
-                setOnClickListener { showTabletSettings() }
+                setOnClickListener { if (isTabletDevice) showTabletSettings() else showTvSettings() }
             }
             row.addView(settings, LinearLayout.LayoutParams(-2, dp(40)))
         }
@@ -527,11 +536,12 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.TOP
             setPadding(dp(8), dp(8), dp(8), dp(8))
-            setBackgroundColor(Color.parseColor("#1A1A1A"))
+            setBackgroundColor(Color.parseColor("#151922"))
             layoutParams = LinearLayout.LayoutParams(tabletRailWidth(), -1)
         }
         tabletRail = rail
         rail.addView(createSidebarClock(), LinearLayout.LayoutParams(-1, -2))
+        addSidebarDivider(rail)
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
@@ -553,7 +563,7 @@ class MainActivity : AppCompatActivity() {
             minWidth = 0
             minimumWidth = 0
             setPadding(dp(9), 0, dp(4), 0)
-            background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#333333"))
+            styleSidebarButton(this, label, false)
             layoutParams = LinearLayout.LayoutParams(-1, dp(44)).apply { bottomMargin = dp(2) }
             setOnClickListener { action() }
         }
@@ -574,6 +584,7 @@ class MainActivity : AppCompatActivity() {
             tabletMenuButtons[original] = duplicate
             body.addView(duplicate)
         }
+        addSidebarDivider(rail)
         rail.addView(item("시청기록") { showWatchHistory() })
         rail.addView(item("앱 종료") { showExitDialog() })
         rail.addView(item("설정") { showTabletSettings() })
@@ -722,6 +733,7 @@ class MainActivity : AppCompatActivity() {
         btnMenuAll.text = "홈"
         topMenuBar.orientation = LinearLayout.VERTICAL
         topMenuBar.gravity = Gravity.TOP
+        topMenuBar.setBackgroundColor(Color.parseColor("#151922"))
         topMenuBar.setPadding(dp(8), dp(12), dp(8), dp(12))
         topMenuBar.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.16f)
         val searchMenu = Button(this).apply {
@@ -745,6 +757,7 @@ class MainActivity : AppCompatActivity() {
         }
         tvSearchMenu = searchMenu
         topMenuBar.addView(createSidebarClock(), LinearLayout.LayoutParams(-1, -2))
+        addSidebarDivider(topMenuBar)
         val railBody = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
@@ -779,11 +792,12 @@ class MainActivity : AppCompatActivity() {
             }
             button.gravity = Gravity.CENTER_VERTICAL or Gravity.START
             button.setPadding(dp(9), 0, dp(4), 0)
-            button.textSize = 15f
+            styleSidebarButton(button, button.text.toString(), false)
             button.nextFocusUpId = menus[(index - 1).coerceAtLeast(0)].id
             button.nextFocusDownId = menus[(index + 1).coerceAtMost(menus.lastIndex)].id
             button.nextFocusLeftId = button.id
             button.nextFocusRightId = webViewContainer.id
+            if (button == history) addSidebarDivider(topMenuBar)
             if (button == history || button == settings || button == exit) topMenuBar.addView(button) else railBody.addView(button)
         }
         val content = LinearLayout(this).apply {
@@ -794,6 +808,45 @@ class MainActivity : AppCompatActivity() {
         mainContainer.addView(topMenuBar)
         mainContainer.addView(content)
         topSearchBar.visibility = View.GONE
+    }
+
+    private fun addSidebarDivider(rail: LinearLayout) {
+        rail.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor("#343A45"))
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }, LinearLayout.LayoutParams(-1, dp(1)).apply {
+            leftMargin = dp(5)
+            rightMargin = dp(5)
+            topMargin = dp(4)
+            bottomMargin = dp(4)
+        })
+    }
+
+    // Selected category and remote focus are deliberately distinct.
+    private fun styleSidebarButton(button: Button, label: String, selected: Boolean) {
+        val color = Color.parseColor(if (selected) "#FFD54F" else "#E0E4EA")
+        button.setTextColor(color)
+        button.setTypeface(null, if (selected) Typeface.BOLD else Typeface.NORMAL)
+        button.textSize = 14f
+        button.maxLines = 1
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            button.setAutoSizeTextTypeUniformWithConfiguration(11, 14, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+        } else if (isTabletDevice) button.textSize = 12f
+        button.gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        button.setPadding(dp(5), 0, dp(3), 0)
+        button.minWidth = 0
+        button.minimumWidth = 0
+        button.minHeight = 0
+        button.minimumHeight = 0
+        button.backgroundTintList = null
+        button.background = createFocusDrawable(
+            if (selected) Color.parseColor("#39352B") else Color.TRANSPARENT,
+            Color.parseColor("#3A414D"), 6f
+        )
+        val icon = SidebarIcon(label, color).apply { setBounds(0, 0, dp(17), dp(17)) }
+        button.setCompoundDrawablesRelative(icon, null, null, null)
+        button.compoundDrawablePadding = dp(5)
     }
 
     private fun focusSidebar() {
@@ -1188,7 +1241,7 @@ class MainActivity : AppCompatActivity() {
     private fun applyRemoteFocusStyles() {
         val menuButtons = listOf(btnMenuMovie, btnMenuDrama, btnMenuEnt, btnMenuDoc, btnMenuAll)
         for (btn in menuButtons) {
-            btn.background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#333333"), 6f)
+            if (!isTvDevice()) btn.background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#333333"), 6f)
         }
         etSearch.background = createFocusDrawable(Color.parseColor("#2E2E2E"), Color.parseColor("#3C3C3C"), 6f)
         btnClearSearch.background = createFocusDrawable(Color.TRANSPARENT, Color.parseColor("#383838"), 6f)
@@ -1314,10 +1367,8 @@ class MainActivity : AppCompatActivity() {
                 btn.setTextColor(Color.parseColor("#E0E0E0"))
                 btn.setTypeface(null, Typeface.NORMAL)
             }
-            tabletMenuButtons[btn]?.let { copy ->
-                copy.setTextColor(btn.currentTextColor)
-                copy.setTypeface(null, if (btn == selected) Typeface.BOLD else Typeface.NORMAL)
-            }
+            if (isTvDevice()) styleSidebarButton(btn, btn.text.toString(), btn == selected)
+            tabletMenuButtons[btn]?.let { copy -> styleSidebarButton(copy, copy.text.toString(), btn == selected) }
         }
     }
 
@@ -2487,21 +2538,71 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun showAppUpdateDialog() {
+        if (isFinishing || isDestroyed || updateDialog?.isShowing == true) return
+        val version = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (_: Exception) { "" }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(10), dp(18), dp(12))
+        }
+        fun line(label: String) = TextView(this).apply {
+            text = label
+            textSize = 16f
+            setPadding(0, dp(8), 0, dp(8))
+            body.addView(this)
+        }
+        line("현재 버전  " + version)
+        val latest = line("최신 버전  확인 전")
+        var selected: TvzoaUpdater.Release? = null
+        fun action(label: String) = Button(this).apply {
+            text = label
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            backgroundTintList = null
+            background = createFocusDrawable(Color.parseColor("#29333B"), Color.parseColor("#404952"))
+            layoutParams = LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) }
+        }
+        val check = action("최신 버전 확인")
+        val install = action("앱 업데이트").apply { visibility = View.GONE }
+        body.addView(check)
+        body.addView(install)
+        val dialog = AlertDialog.Builder(this).setTitle("앱 업데이트")
+            .setView(body).setNegativeButton("닫기", null).create()
+        updateDialog = dialog
+        dialog.setOnDismissListener { if (updateDialog === dialog) updateDialog = null }
+        check.setOnClickListener {
+            latest.text = "최신 버전  확인 중…"
+            install.visibility = View.GONE
+            selected = null
+            appUpdater.value.check { result ->
+                if (updateDialog === dialog && dialog.isShowing && !isFinishing && !isDestroyed) {
+                    latest.text = result.message
+                    selected = result.release
+                    install.visibility = if (selected != null) View.VISIBLE else View.GONE
+                }
+            }
+        }
+        install.setOnClickListener { selected?.let { appUpdater.value.confirmDownload(it) } }
+        dialog.setOnShowListener { check.requestFocus() }
+        dialog.show()
+    }
+
     private fun showTvSettings() {
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (_: Exception) { "" }
         val dialog = AlertDialog.Builder(this).setTitle("설정")
-            .setItems(arrayOf("날짜 및 시간", "사이트 주소 변경", "캐시 지우기", "앱 정보 · " + version)) { _, index ->
+            .setItems(arrayOf("앱 업데이트 · " + version, "날짜 및 시간", "사이트 주소 변경", "캐시 지우기", "앱 정보 · " + version)) { _, index ->
                 when (index) {
-                    0 -> showClockSettings()
-                    1 -> showUrlDialog()
-                    2 -> AlertDialog.Builder(this).setTitle("캐시 지우기")
+                    0 -> showAppUpdateDialog()
+                    1 -> showClockSettings()
+                    2 -> showUrlDialog()
+                    3 -> AlertDialog.Builder(this).setTitle("캐시 지우기")
                         .setMessage("임시 파일만 삭제합니다. 시청 기록은 유지됩니다.")
                         .setNegativeButton("취소", null)
                         .setPositiveButton("삭제") { _, _ ->
                             webView?.clearCache(true)
                             Toast.makeText(this, "캐시를 지웠습니다.", Toast.LENGTH_SHORT).show()
                         }.show()
-                    3 -> AlertDialog.Builder(this).setTitle("TVZOA")
+                    4 -> AlertDialog.Builder(this).setTitle("TVZOA")
                         .setMessage("버전 " + version + "\n현재 사이트: " + getSavedUrl())
                         .setPositiveButton("확인", null).show()
                 }

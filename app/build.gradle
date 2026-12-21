@@ -4,7 +4,7 @@ plugins {
 }
 
 // Actions builds track the build number; standalone builds keep the current baseline.
-def tvzoaBuildNumber = Math.max(39, (System.getenv("GITHUB_RUN_NUMBER") ?: "39").toInteger())
+def tvzoaBuildNumber = Math.max(44, (System.getenv("GITHUB_RUN_NUMBER") ?: "44").toInteger())
 
 android {
     namespace 'com.simple.tvbrowser'
@@ -18,9 +18,22 @@ android {
         versionName "1.0.${tvzoaBuildNumber}"
     }
 
+    def signingPath = System.getenv("TVZOA_KEYSTORE_PATH")
+    signingConfigs {
+        if (signingPath) {
+            tvzoaRelease {
+                storeFile file(signingPath)
+                storeType 'PKCS12'
+                storePassword System.getenv("TVZOA_STORE_PASSWORD")
+                keyAlias System.getenv("TVZOA_KEY_ALIAS")
+                keyPassword System.getenv("TVZOA_KEY_PASSWORD")
+            }
+        }
+    }
     buildTypes {
         release {
             minifyEnabled false
+            if (signingPath) signingConfig signingConfigs.tvzoaRelease
         }
     }
 
