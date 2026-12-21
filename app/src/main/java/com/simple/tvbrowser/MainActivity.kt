@@ -42,7 +42,6 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -85,14 +84,6 @@ class MainActivity : AppCompatActivity() {
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isExpandedFullscreen = false
     private var systemBarsHiddenByApp = false
-    private var barsVisibleBeforeFullscreen: Int? = null
-    private var barsBehaviorBeforeFullscreen: Int? = null
-    private var restoreBarsPending = false
-    private val restoreBarsAfterFrame = Runnable {
-        restoreBarsPending = false
-        if (!isDestroyed && !isFinishing && !isTvDevice() && !isExpandedFullscreen && customView == null)
-            restorePreviousSystemBars()
-    }
     private var tvSearchOpen = false
     private var tvSearchMenu: Button? = null
     private var selectedMenu: Button? = null
@@ -255,10 +246,6 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        if (restoreBarsPending) {
-            window.decorView.removeCallbacks(restoreBarsAfterFrame)
-            restoreBarsPending = false
-        }
         cancelTvSeek()
         hidePlaybackHud()
         clockHandler.removeCallbacks(clockTick)
@@ -276,62 +263,18 @@ class MainActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    // 제스처/3버튼 모드 자체는 건드리지 않는다. 전체화면 직전 각 시스템 바의 표시 상태만 보존한다.
-    private fun managedSystemBars(): Int = WindowInsetsCompat.Type.statusBars() or
-        WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.captionBar()
-
-    private fun visibleSystemBars(): Int? {
-        val insets = ViewCompat.getRootWindowInsets(window.decorView) ?: return null
-        var visible = 0
-        for (type in intArrayOf(WindowInsetsCompat.Type.statusBars(),
-            WindowInsetsCompat.Type.navigationBars(), WindowInsetsCompat.Type.captionBar())) {
-            if (insets.isVisible(type)) visible = visible or type
-        }
-        return visible
-    }
-
-    private fun restorePreviousSystemBars() {
-        if (!systemBarsHiddenByApp) return
-        val controller = WindowCompat.getInsetsController(window, window.decorView)
-        val allBars = managedSystemBars()
-        val show = (barsVisibleBeforeFullscreen ?: allBars) and allBars
-        val hide = allBars and show.inv()
-        val priorBehavior = barsBehaviorBeforeFullscreen
-        systemBarsHiddenByApp = false
-        barsVisibleBeforeFullscreen = null
-        barsBehaviorBeforeFullscreen = null
-        if (priorBehavior != null && controller.systemBarsBehavior != priorBehavior)
-            controller.systemBarsBehavior = priorBehavior
-        // 진입 전 실제로 표시하던 종류만 복원한다. 숨김 상태였던 내비게이션 바를 강제로 표시하지 않는다.
-        if (show != 0) controller.show(show)
-        if (hide != 0) controller.hide(hide)
-    }
-
+    // 앱 확장 전체화면과 WebChromeClient 전체화면 모두 시스템 상태/내비게이션 바를 숨긴다.
     private fun syncFullscreenBars() {
         if (isTvDevice()) return
         val fullscreen = isExpandedFullscreen || customView != null
-        val decor = window.decorView
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
         if (fullscreen) {
-            if (restoreBarsPending) {
-                decor.removeCallbacks(restoreBarsAfterFrame)
-                restoreBarsPending = false
-            }
-            val controller = WindowCompat.getInsetsController(window, decor)
-            val visible = visibleSystemBars()
-            if (!systemBarsHiddenByApp) {
-                barsVisibleBeforeFullscreen = visible ?: managedSystemBars()
-                barsBehaviorBeforeFullscreen = controller.systemBarsBehavior
-                systemBarsHiddenByApp = true
-                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                controller.hide(managedSystemBars())
-            } else if (visible != null && visible != 0) {
-                // 회전/포커스 변경으로 실제 재노출된 종류만 숨긴다.
-                controller.hide(visible)
-            }
-        } else if (systemBarsHiddenByApp && !restoreBarsPending) {
-            // 네이티브/앱 전체화면이 즉시 이어지면 중간에 바를 표시했다가 숨기는 일을 피한다.
-            restoreBarsPending = true
-            decor.postOnAnimation(restoreBarsAfterFrame)
+            systemBarsHiddenByApp = true
+            controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else if (systemBarsHiddenByApp) {
+            systemBarsHiddenByApp = false
+            controller.show(WindowInsetsCompat.Type.systemBars())
         }
     }
 
@@ -1704,8 +1647,8 @@ class MainActivity : AppCompatActivity() {
                 tabletRail?.visibility = View.GONE
                 playerControlBar.visibility = View.GONE
                 if (fire) wv.post { settleFirePlayerViewport() }
-                syncFullscreenBars()
                 if (!isTvDevice() && !isTabletDevice) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                syncFullscreenBars()
                 updateScreenAwake()
                 wv.requestFocus()
                 showFullscreenEntryGuide()
@@ -2707,8 +2650,8 @@ class MainActivity : AppCompatActivity() {
                         view?.postInvalidateOnAnimation()
                     }
                 }
-                syncFullscreenBars()
                 if (!isTvDevice() && !isTabletDevice) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                syncFullscreenBars()
                 updateScreenAwake()
                 showFullscreenEntryGuide()
             }
@@ -2743,9 +2686,8 @@ class MainActivity : AppCompatActivity() {
                         }
                         /* TV 리모컨에 중복 웹 메뉴를 노출하지 않는다. */
                         html.tvzoa-tv #sideCats, html.tvzoa-tv #sideMask,
-                        html.tvzoa-tv .mobile-bottom-menu,
                         html.tvzoa-tablet-side #sideCats, html.tvzoa-tablet-side #sideMask,
-                        html.tvzoa-tablet-side .mobile-bottom-menu { display:none !important; }
+                        html .mobile-bottom-menu { display:none !important; }
                         html.tvzoa-tv main.tvzoa-list-main,
                         html.tvzoa-tablet-side main.tvzoa-list-main,
                         html.tvzoa-phone main.tvzoa-list-main {
