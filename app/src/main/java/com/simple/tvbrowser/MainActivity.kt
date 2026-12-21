@@ -89,6 +89,18 @@ class MainActivity : AppCompatActivity() {
     private var selectedMenu: Button? = null
     private var playbackHud: TextView? = null
     private val hideHud = Runnable { playbackHud?.visibility = View.GONE }
+    private var remoteGuideHud: LinearLayout? = null
+    private var remoteGuideStatus: TextView? = null
+    private var remoteGuideTimeline: LinearLayout? = null
+    private var remoteGuideCurrent: TextView? = null
+    private var remoteGuideTotal: TextView? = null
+    private var remoteGuideProgress: ProgressBar? = null
+    private var remoteGuideLongHint: TextView? = null
+    private var remoteGuideGeneration = 0
+    private val hideRemoteGuide = Runnable {
+        remoteGuideGeneration++
+        remoteGuideHud?.visibility = View.GONE
+    }
     private var seekHud: LinearLayout? = null
     private var seekHudTime: TextView? = null
     private var seekHudBar: ProgressBar? = null
@@ -831,13 +843,158 @@ class MainActivity : AppCompatActivity() {
         else -> null
     }
 
-    private fun fullscreenGuideText(): String {
-        fun line(vararg actions: FullscreenAction) = actions.joinToString("     ") { it.label() }
-        return listOf(
-            line(FullscreenAction.SEEK_BACK, FullscreenAction.TOGGLE, FullscreenAction.SEEK_FORWARD),
-            line(FullscreenAction.GUIDE, FullscreenAction.SPEED, FullscreenAction.EXIT)
-        ).let { if (isTvDevice() || (isTabletDevice && tabletSide)) it + "◀▶ 길게 누르기: 빠른 탐색" else it }
-            .joinToString("\n")
+    // MTV-style keycaps are only a native display; no WebView, key routing or playback changes.
+    private fun supportsFastRemoteSeek(): Boolean = isTvDevice() || (isTabletDevice && tabletSide)
+
+    private fun remoteHelpRows(): LinearLayout {
+        val gold = Color.parseColor("#E7B962")
+        val block = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            isFocusable = false
+            isClickable = false
+        }
+        fun row(vararg groups: Pair<String, String>) {
+            val line = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isFocusable = false
+            }
+            groups.forEachIndexed { index, group ->
+                if (index > 0) line.addView(View(this).apply {
+                    setBackgroundColor(Color.parseColor("#666666"))
+                    isFocusable = false
+                }, LinearLayout.LayoutParams(dp(1), dp(28)).apply {
+                    leftMargin = dp(7); rightMargin = dp(7)
+                })
+                val cell = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    isFocusable = false
+                }
+                cell.addView(TextView(this).apply {
+                    text = group.first
+                    setTextColor(gold)
+                    textSize = 17f
+                    setTypeface(null, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    setPadding(dp(6), dp(3), dp(6), dp(3))
+                    background = GradientDrawable().apply {
+                        setColor(Color.parseColor("#29251D"))
+                        setStroke(dp(1), Color.parseColor("#9C814C"))
+                        cornerRadius = dp(4).toFloat()
+                    }
+                    isFocusable = false
+                }, LinearLayout.LayoutParams(-2, -2))
+                cell.addView(TextView(this).apply {
+                    text = group.second
+                    textSize = 17f
+                    setTextColor(Color.WHITE)
+                    setTypeface(null, Typeface.BOLD)
+                    isFocusable = false
+                    setPadding(dp(7), dp(2), 0, dp(2))
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                line.addView(cell, LinearLayout.LayoutParams(0, -2, 1f))
+            }
+            block.addView(line, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+        }
+        // Keys and captions match fullscreenActionForKey(), and seek seconds come from the shared definition.
+        row("◀ ▶" to "${FullscreenAction.SEEK_FORWARD.seconds}초 이동",
+            "OK" to "재생 / 일시정지", "▼" to "배속 설정")
+        row("▲" to "조작 안내", "뒤로" to "일반 화면")
+        return block
+    }
+
+    private fun hideMessageAndGuide() {
+        playbackHud?.removeCallbacks(hideHud)
+        playbackHud?.visibility = View.GONE
+        remoteGuideHud?.removeCallbacks(hideRemoteGuide)
+        remoteGuideGeneration++
+        remoteGuideHud?.visibility = View.GONE
+    }
+
+    private fun showRemoteGuide(root: FrameLayout) {
+        val hud = remoteGuideHud ?: LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(14))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#EB101010"))
+                cornerRadius = dp(10).toFloat()
+            }
+            isFocusable = false
+            isClickable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            remoteGuideStatus = TextView(this@MainActivity).apply {
+                textSize = 21f
+                setTypeface(null, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+            }
+            addView(remoteGuideStatus, LinearLayout.LayoutParams(-1, -2))
+            remoteGuideTimeline = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                val times = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    remoteGuideCurrent = TextView(this@MainActivity).apply {
+                        textSize = 17f; setTextColor(Color.WHITE)
+                    }
+                    remoteGuideTotal = TextView(this@MainActivity).apply {
+                        textSize = 17f; gravity = Gravity.END; setTextColor(Color.WHITE)
+                    }
+                    addView(remoteGuideCurrent, LinearLayout.LayoutParams(0, -2, 1f))
+                    addView(remoteGuideTotal, LinearLayout.LayoutParams(0, -2, 1f))
+                }
+                addView(times, LinearLayout.LayoutParams(-1, -2))
+                remoteGuideProgress = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                    max = 10000
+                    progressTintList = ColorStateList.valueOf(Color.parseColor("#E7B962"))
+                    progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#555555"))
+                    isFocusable = false
+                }
+                addView(remoteGuideProgress, LinearLayout.LayoutParams(-1, dp(10)).apply { topMargin = dp(4) })
+            }
+            addView(remoteGuideTimeline, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+            addView(remoteHelpRows(), LinearLayout.LayoutParams(-1, -2))
+            remoteGuideLongHint = TextView(this@MainActivity).apply {
+                text = "◀ ▶ 길게 누르기: 빠른 탐색"
+                textSize = 15f
+                setTextColor(Color.parseColor("#DDDDDD"))
+            }
+            addView(remoteGuideLongHint, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+            root.addView(this, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+            remoteGuideHud = this
+        }
+        val side = (root.width * 0.05f).toInt().coerceIn(dp(12), dp(48))
+        (hud.layoutParams as? FrameLayout.LayoutParams)?.let {
+            it.leftMargin = side; it.rightMargin = side; it.bottomMargin = dp(26)
+            hud.layoutParams = it
+        }
+        remoteGuideStatus?.text = "리모컨 조작 안내"
+        remoteGuideCurrent?.text = "--:--"
+        remoteGuideTotal?.text = "--:--"
+        remoteGuideProgress?.progress = 0
+        remoteGuideTimeline?.visibility = View.VISIBLE
+        remoteGuideLongHint?.visibility = if (supportsFastRemoteSeek()) View.VISIBLE else View.GONE
+        hud.removeCallbacks(hideRemoteGuide)
+        hud.visibility = View.VISIBLE
+        hud.bringToFront()
+        hud.postDelayed(hideRemoteGuide, 4500L)
+        val generation = ++remoteGuideGeneration
+        // Read a snapshot once, not a timer or playback command. Even when inaccessible, the guide remains readable.
+        videoCommand("return [v.currentTime,v.duration,v.paused?'PAUSE':'PLAY',v.playbackRate].join('|');") { reply ->
+            if (generation != remoteGuideGeneration || hud.visibility != View.VISIBLE ||
+                (!isExpandedFullscreen && customView == null) || speedDialogOpen) return@videoCommand
+            val parts = reply.split("|")
+            val at = parts.getOrNull(0)?.toDoubleOrNull()
+            val duration = parts.getOrNull(1)?.toDoubleOrNull()
+            val state = when (parts.getOrNull(2)) { "PLAY" -> "재생 중"; "PAUSE" -> "일시정지"; else -> null }
+            val rate = parts.getOrNull(3)?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
+            if (state != null) remoteGuideStatus?.text = state + (rate?.let { "  ·  " + it.toString().removeSuffix(".0") + "×" } ?: "")
+            if (at != null && duration != null && at.isFinite() && duration.isFinite() && duration > 0) {
+                remoteGuideCurrent?.text = playbackTime(at.coerceIn(0.0, duration))
+                remoteGuideTotal?.text = playbackTime(duration)
+                remoteGuideProgress?.progress = (at.coerceIn(0.0, duration) / duration * 10000).toInt()
+                remoteGuideTimeline?.visibility = View.VISIBLE
+            }
+        }
     }
 
     private fun showFullscreenEntryGuide() {
@@ -858,6 +1015,8 @@ class MainActivity : AppCompatActivity() {
         if (!guideOnly && message == null) return
         seekHandler.removeCallbacks(hideSeekHud)
         seekHud?.visibility = View.GONE
+        hideMessageAndGuide()
+        if (guideOnly) { showRemoteGuide(root); return }
         val hud = playbackHud ?: TextView(this).apply {
             visibility = View.GONE
             setTextColor(Color.WHITE)
@@ -878,18 +1037,17 @@ class MainActivity : AppCompatActivity() {
             ).apply { bottomMargin = dp(26) })
             playbackHud = this
         }
-        hud.text = if (guideOnly) fullscreenGuideText() else message ?: return
+        hud.text = message ?: return
         hud.maxWidth = (root.width - dp(32)).takeIf { it > dp(160) }
             ?: (resources.displayMetrics.widthPixels - dp(32)).coerceAtLeast(dp(160))
         hud.removeCallbacks(hideHud)
         hud.visibility = View.VISIBLE
         hud.bringToFront()
-        hud.postDelayed(hideHud, if (guideOnly) 4500L else 1800L)
+        hud.postDelayed(hideHud, 1800L)
     }
 
     private fun hidePlaybackHud() {
-        playbackHud?.removeCallbacks(hideHud)
-        playbackHud?.visibility = View.GONE
+        hideMessageAndGuide()
         seekHandler.removeCallbacks(hideSeekHud)
         seekHud?.visibility = View.GONE
     }
@@ -910,14 +1068,13 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val root = findViewById<ViewGroup>(android.R.id.content) as? FrameLayout ?: return
-        playbackHud?.removeCallbacks(hideHud)
-        playbackHud?.visibility = View.GONE
+        hideMessageAndGuide()
         val hud = seekHud ?: LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setPadding(dp(18), dp(12), dp(18), dp(12))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E61A1A1A"))
+                setColor(Color.parseColor("#EB101010"))
                 cornerRadius = dp(10).toFloat()
             }
             isFocusable = false
@@ -931,17 +1088,12 @@ class MainActivity : AppCompatActivity() {
             addView(seekHudTime, LinearLayout.LayoutParams(-1, -2))
             seekHudBar = ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
                 max = 10000
-                progressTintList = ColorStateList.valueOf(Color.parseColor("#FFD54F"))
-                progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#666666"))
+                progressTintList = ColorStateList.valueOf(Color.parseColor("#E7B962"))
+                progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#555555"))
                 isFocusable = false
             }
             addView(seekHudBar, LinearLayout.LayoutParams(-1, dp(12)).apply { topMargin = dp(6); bottomMargin = dp(6) })
-            addView(TextView(this@MainActivity).apply {
-                text = "◀▶ 탐색  ·  OK 재생/정지  ·  ▼ 배속"
-                textSize = 14f
-                gravity = Gravity.CENTER
-                setTextColor(Color.parseColor("#DDDDDD"))
-            }, LinearLayout.LayoutParams(-1, -2))
+            addView(remoteHelpRows(), LinearLayout.LayoutParams(-1, -2))
             root.addView(this, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 leftMargin = dp(36); rightMargin = dp(36); bottomMargin = dp(24)
             })
@@ -3099,7 +3251,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     function markPlayer(el){
                         var p=el.closest('.mac-player-container');
-                        if(p && p.querySelector('.mac-player-box') && p.querySelector('.mac-info-box .mac-episode-grid'))
+                        if(p && !p.classList.contains('tvzoa-player-split') &&
+                            p.querySelector('.mac-player-box') && p.querySelector('.mac-info-box .mac-episode-grid'))
                             p.classList.add('tvzoa-player-split');
                     }
                     function markHeading(el){
@@ -3504,19 +3657,26 @@ class MainActivity : AppCompatActivity() {
                     } else window.__tvzoaFireResize();
                 }
 
-                function configurePlayerLayout() {
-                    document.documentElement.classList.toggle('tvzoa-player-page',location.pathname.indexOf('play.php')!==-1);
+                function configurePlayerLayout(updateEpisodes) {
+                    var root=document.documentElement, onPlayerPage=location.pathname.indexOf('play.php')!==-1;
+                    if(root.classList.contains('tvzoa-player-page')!==onPlayerPage)
+                        root.classList.toggle('tvzoa-player-page',onPlayerPage);
                     var playerContainer=document.querySelector('.mac-player-container');
-                    if (playerContainer && playerContainer.querySelector('.mac-player-box') &&
+                    // 영상 노드가 교체되어도 회차 영역의 기존 split 클래스나 배치를 다시 쓰지 않는다.
+                    if (playerContainer && !playerContainer.classList.contains('tvzoa-player-split') &&
+                        playerContainer.querySelector('.mac-player-box') &&
                         playerContainer.querySelector('.mac-info-box .mac-episode-grid')) {
                         playerContainer.classList.add('tvzoa-player-split');
                     }
                     configureFirePlayer();
                     if (tvMode) {
-                        var episodes=document.querySelectorAll('.mac-ep-btn');
-                        for (var ei=0; ei<episodes.length; ei++) {
-                            if(episodes[ei].getAttribute('tabindex')!=='0') episodes[ei].setAttribute('tabindex','0');
-                            if(episodes[ei].getAttribute('role')!=='button') episodes[ei].setAttribute('role','button');
+                        // 새 회차/버튼 교체 때만 미설정 요소를 처리한다. 영상 재초기화는 회차를 건드리지 않는다.
+                        if(updateEpisodes!==false){
+                            var episodes=document.querySelectorAll('.mac-ep-btn:not([tabindex="0"]),.mac-ep-btn:not([role="button"])');
+                            for (var ei=0; ei<episodes.length; ei++) {
+                                if(episodes[ei].getAttribute('tabindex')!=='0') episodes[ei].setAttribute('tabindex','0');
+                                if(episodes[ei].getAttribute('role')!=='button') episodes[ei].setAttribute('role','button');
+                            }
                         }
                         // 앱의 재생/전체화면 버튼을 사용하도록 native video UI의 중복 포커스를 제거.
                         var mainVideo=document.querySelector('#mac-video');
@@ -3538,8 +3698,8 @@ class MainActivity : AppCompatActivity() {
                     recordHistory();
                 }
 
-                function refreshPlayerStructure() {
-                    configurePlayerLayout();
+                function refreshPlayerStructure(updateEpisodes) {
+                    configurePlayerLayout(updateEpisodes);
                     bindHistoryVideo();
                 }
 
@@ -3884,15 +4044,27 @@ class MainActivity : AppCompatActivity() {
                         },180);
                     }
                     window.__tvzoaScheduleClean=scheduleClean;
-                    var playerRefreshTimer=0;
-                    function schedulePlayerRefresh() {
+                    var playerRefreshTimer=0, episodeRefreshPending=false;
+                    function schedulePlayerRefresh(updateEpisodes) {
+                        // 같은 프레임의 여러 변경을 합치되 회차 변경 플래그는 잃지 않는다.
+                        if(updateEpisodes!==false) episodeRefreshPending=true;
                         if(playerRefreshTimer) return;
                         playerRefreshTimer=setTimeout(function(){
                             playerRefreshTimer=0;
-                            if(!document.hidden) refreshPlayerStructure();
+                            if(!document.hidden){
+                                var refreshEpisodes=episodeRefreshPending;
+                                episodeRefreshPending=false;
+                                refreshPlayerStructure(refreshEpisodes);
+                            }
                         },0);
                     }
-                    var playerStructure='.mac-player-container,.mac-player-box,.mac-info-box,.mac-episode-grid,.mac-ep-btn,#mac-video';
+                    var episodeStructure='.mac-player-container,.mac-info-box,.mac-episode-grid,.mac-ep-btn';
+                    var videoStructure='.mac-player-container,.mac-player-box,#mac-video';
+                    function touchesStructure(changed,selector) {
+                        return changed.some(function(n){
+                            return n.nodeType===1&&(n.matches(selector)||n.querySelector(selector));
+                        });
+                    }
                     // 사진/카드가 추가되는 것은 목록 전체의 HTML을 다시 정리할 이유가 아니다.
                     // 폼, 페이지 번호, 외부 링크 등의 실제 구조 변화는 이전처럼 일반 정리 경로로 보낸다.
                     function collectPosterLinks(node,links){
@@ -3917,7 +4089,7 @@ class MainActivity : AppCompatActivity() {
                         return false;
                     }
                     var observer = new MutationObserver(function(records) {
-                        var isPlayer=location.pathname.indexOf('play.php')!==-1, full=false, playerChanged=false;
+                        var isPlayer=location.pathname.indexOf('play.php')!==-1, full=false, playerChanged=false, episodesChanged=false;
                         var touchedForms=!isPlayer&&!tvMode?new Set():null;
                         var touchedPosters=!isPlayer?new Set():null;
                         records.forEach(function(r){
@@ -3960,16 +4132,15 @@ class MainActivity : AppCompatActivity() {
                                 return;
                             }
                             if(r.type!=='childList')return;
-                            // 플레이어의 버퍼링용 DOM/컨트롤 변경은 전체 레이아웃 정리와 분리한다.
-                            // 실제 영상 노드 또는 회차 구조가 추가/교체된 경우에만 해당 구조를 재설정한다.
-                            var structural=changed.some(function(n){
-                                return n.nodeType===1&&(n.matches(playerStructure)||n.querySelector(playerStructure));
-                            });
-                            if(node.closest('.mac-player-box,.mac-info-box,.mac-episode-grid,.mac-ep-btn')){
-                                if(structural)playerChanged=true;
+                            // 영상 교체와 회차 목록 구조 변경을 구분한다. 버퍼링/영상 변경만으로 회차를 재처리하지 않는다.
+                            var episodeMutation=touchesStructure(changed,episodeStructure);
+                            var videoMutation=touchesStructure(changed,videoStructure);
+                            if(episodeMutation||videoMutation){
+                                playerChanged=true;
+                                if(episodeMutation) episodesChanged=true;
                                 return;
                             }
-                            if(structural){playerChanged=true;return;}
+                            if(node.closest('.mac-player-box,.mac-info-box,.mac-episode-grid,.mac-ep-btn'))return;
                             // 플레이어 내부의 비구조적 변화는 전체 스캔하지 않는다.
                             if(node.closest('.mac-player-container'))return;
                             if(changed.some(function(n){return n.nodeType===1;}))full=true;
@@ -3983,7 +4154,7 @@ class MainActivity : AppCompatActivity() {
                         }
                         if(touchedForms)touchedForms.forEach(function(f){if(document.documentElement.contains(f))tvzoaUpdateSearchForm(f,true);});
                         if(full)scheduleClean();
-                        else if(playerChanged)schedulePlayerRefresh();
+                        else if(playerChanged)schedulePlayerRefresh(episodesChanged);
                     });
                     observer.observe(document.documentElement, {childList:true,subtree:true,characterData:!player});
                     if(window.__tvzoaStopEarlyStyleObserver)window.__tvzoaStopEarlyStyleObserver();

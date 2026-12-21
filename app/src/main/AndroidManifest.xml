@@ -14,18 +14,15 @@
 
     <application
         android:allowBackup="true"
-        android:banner="@drawable/tv_banner_launcher"
+        android:banner="@drawable/tv_banner"
         android:hardwareAccelerated="true"
-        android:icon="@drawable/ic_tvzoa_logo"
+        android:icon="@drawable/ic_tvzoa_logo_vector"
         android:label="TVZOA 심플"
-        android:roundIcon="@drawable/ic_tvzoa_round"
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="true">
 
         <activity
             android:name=".MainActivity"
-            android:icon="@drawable/ic_tvzoa_logo"
-            android:banner="@drawable/tv_banner_launcher"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation"
             android:exported="true">
             <intent-filter>
