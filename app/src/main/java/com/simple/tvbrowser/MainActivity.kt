@@ -1266,10 +1266,9 @@ class MainActivity : AppCompatActivity() {
         val wv = view ?: return
         val generation = pageGeneration
         if (url != currentMainUrl || listReadyGeneration == generation || cleanInFlightGeneration == generation) return
-        val mobileList = !isTvDevice() && !currentMainPageIsPlayer
-        // 느린 연결에서 기존 6초 안전 타임아웃이 먼저 끝났다면 새 목록의 첫 프레임만 다시 가린다.
-        // TV와 재생 페이지는 기존 가림/해제 경로를 유지한다.
-        if (mobileList && listGate?.visibility != View.VISIBLE) beginListGate(generation)
+        val listPage = !currentMainPageIsPlayer
+        val mobileList = listPage && !isTvDevice()
+        // onPageStarted에서만 가린다. 타임아웃 등으로 이미 표시한 목록을 다시 가리지 않는다.
         cleanInFlightGeneration = generation
         fun finish() {
             cleanInFlightGeneration = -1L
@@ -1290,13 +1289,23 @@ class MainActivity : AppCompatActivity() {
                     if (currentMainPageIsPlayer) settleFirePlayerViewport()
                     if (!currentMainPageIsPlayer && isTvDevice() && pendingPosterFocus)
                         focusCategoryPoster(posterFocusGeneration, onFinished = { revealCleanList(wv, generation) })
-                    else revealCleanList(wv, generation)
+                    else if (mobileList && phoneListTopPending) {
+                        // 목록을 가린 상태에서 메뉴 이동 스크롤을 한 번만 정리한다.
+                        // 이미 타임아웃으로 표시했다면 사용자가 이동한 화면을 뒤늦게 움직이지 않는다.
+                        phoneListTopPending = false
+                        if (listGate?.visibility == View.VISIBLE) {
+                            wv.scrollTo(0, 0)
+                            wv.evaluateJavascript("window.scrollTo(0,0);") {
+                                if (generation == pageGeneration && url == currentMainUrl) revealCleanList(wv, generation)
+                            }
+                        } else revealCleanList(wv, generation)
+                    } else revealCleanList(wv, generation)
                 }
             }
-            // 휴대폰/태블릿의 느린 목록 로딩 중에는 큰 정리 스크립트를 반복 전송하지 않는다.
-            // 포스터 HTML 또는 파싱 완료(검색 결과 없음 포함)만 확인하고 이미지 로딩은 기다리지 않는다.
-            if (mobileList) {
-                wv.evaluateJavascript("!!(document.body && (document.readyState !== 'loading' || document.querySelector('.card-img-wrap[href*=\"play.php\"]')))") { ready ->
+            // 모든 기기에서 목록 HTML 파싱을 마친 뒤 첫 정리 프레임을 공개한다.
+            // 큰 정리 스크립트를 반복 전송하거나 포스터 이미지 다운로드를 기다리지 않는다.
+            if (listPage) {
+                wv.evaluateJavascript("!!(document.body && document.readyState !== 'loading')") { ready ->
                     if (generation != pageGeneration || url != currentMainUrl) return@evaluateJavascript
                     if (ready == "true") inject() else retry()
                 }
@@ -2603,10 +2612,7 @@ class MainActivity : AppCompatActivity() {
                 topProgressBar.visibility = View.GONE
                 cleanVisiblePage(view, url)
                 if (currentMainPageIsPlayer) restoreHistoryEpisode()
-                else if (!isTvDevice() && phoneListTopPending) {
-                    phoneListTopPending = false
-                    scrollListToTop()
-                }
+                // 목록 스크롤은 첫 화면 표시 전에 이미 처리한다. 이미지 로딩 완료 후에는 이동시키지 않는다.
             }
         }
 
@@ -3178,9 +3184,8 @@ class MainActivity : AppCompatActivity() {
                 var player=location.pathname.indexOf('play.php')!==-1;
                 var firePlayer=$fire && player;
                 if (document.readyState==='loading') {
-                    if (player ? !(document.querySelector('.mac-player-container .mac-player-box') &&
-                        document.querySelector('.mac-player-container .mac-info-box .mac-episode-grid .mac-ep-btn')) :
-                        !document.querySelector('.card-img-wrap[href*="play.php"]')) return 'WAIT';
+                    if (!player || !(document.querySelector('.mac-player-container .mac-player-box') &&
+                        document.querySelector('.mac-player-container .mac-info-box .mac-episode-grid .mac-ep-btn'))) return 'WAIT';
                 }
                 if (window.__tvzoaScheduleClean) {
                     // 뒤로가기 캐시 포함: 새 page generation만 동기 정리한 뒤 가림을 해제한다.
@@ -3346,8 +3351,8 @@ class MainActivity : AppCompatActivity() {
                     });
                 }
 
-                function configureContentLayout() {
-                    var cards = document.querySelectorAll('.card-img-wrap[href*="play.php"]');
+                var posterLinkSelector='.card-img-wrap[href*="play.php"]';
+                function configurePosterCards(cards) {
                     var gridsSeen=new Set();
                     for (var ci=0; ci<cards.length; ci++) {
                         var a = cards[ci], card = a.closest('.card');
@@ -3371,6 +3376,10 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                     }
+                }
+
+                function configureContentLayout() {
+                    configurePosterCards(document.querySelectorAll(posterLinkSelector));
                     configurePlayerLayout();
                 }
 
@@ -3602,7 +3611,8 @@ class MainActivity : AppCompatActivity() {
                     var imgs = document.querySelectorAll('img');
                     for (var n = 0; n < imgs.length; n++) {
                         var img = imgs[n];
-                        if (img.dataset.tvzoaHidden === '1' || ((tvMode || tabletSideMode) && img.closest('.card-img-wrap[href*="play.php"]'))) continue;
+                        // 정상 콘텐츠 포스터는 원본 이미지 비율/파일명이 광고와 비슷해도 목록에서 제거하지 않는다.
+                        if (img.dataset.tvzoaHidden === '1' || ((!hasPlayer || tvMode || tabletSideMode) && img.closest('.card-img-wrap[href*="play.php"]'))) continue;
                         var nw = img.naturalWidth || 0;
                         var nh = img.naturalHeight || 0;
                         var w = img.width || 0;
@@ -3716,8 +3726,12 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                window.__tvzoaCleanNow=cleanPageFast;
-                cleanPageFast();
+                window.__tvzoaCleanNow=function(){
+                    // 뒤로가기 캐시/첫 표시 준비로 이미 동기 정리했으면 예약된 목록 전체 정리를 중복 실행하지 않는다.
+                    if(!player && cleanTimer){clearTimeout(cleanTimer);cleanTimer=0;}
+                    cleanPageFast();
+                };
+                window.__tvzoaCleanNow();
                 runAdSkipperAllFrames();
 
                 if (!window.__tvzoaHooksInstalled && document.documentElement) {
@@ -3849,14 +3863,46 @@ class MainActivity : AppCompatActivity() {
                         },0);
                     }
                     var playerStructure='.mac-player-container,.mac-player-box,.mac-info-box,.mac-episode-grid,.mac-ep-btn,#mac-video';
+                    // 사진/카드가 추가되는 것은 목록 전체의 HTML을 다시 정리할 이유가 아니다.
+                    // 폼, 페이지 번호, 외부 링크 등의 실제 구조 변화는 이전처럼 일반 정리 경로로 보낸다.
+                    function collectPosterLinks(node,links){
+                        if(!links||!node||node.nodeType!==1||!document.documentElement.contains(node))return;
+                        if(node.matches(posterLinkSelector))links.add(node);
+                        node.querySelectorAll(posterLinkSelector).forEach(function(a){links.add(a);});
+                        var card=node.closest('.card');
+                        if(card)card.querySelectorAll(posterLinkSelector).forEach(function(a){links.add(a);});
+                    }
+                    function hasOtherControls(n){
+                        if(!n||n.nodeType!==1)return false;
+                        var selector='form,iframe,video,button,input,select,a[href]:not([href*="play.php"]):not([href*="detail.php"])';
+                        return n.matches(selector)||!!n.querySelector(selector);
+                    }
+                    function posterOnlyMutation(node,changed){
+                        if(!node||!changed.length)return false;
+                        var card=node.closest('.card');
+                        if(card&&card.querySelector(posterLinkSelector))
+                            return changed.every(function(n){return n.nodeType===3 || (n.nodeType===1&&!hasOtherControls(n));});
+                        if(node.matches('.tvzoa-poster-grid,.grid'))
+                            return changed.every(function(n){return n.nodeType===3 || (n.nodeType===1&&n.matches('.card')&&!!n.querySelector(posterLinkSelector)&&!hasOtherControls(n));});
+                        return false;
+                    }
                     var observer = new MutationObserver(function(records) {
                         var isPlayer=location.pathname.indexOf('play.php')!==-1, full=false, playerChanged=false;
                         var touchedForms=!isPlayer&&!tvMode?new Set():null;
+                        var touchedPosters=!isPlayer?new Set():null;
                         records.forEach(function(r){
                             var node=r.target.nodeType===1?r.target:r.target.parentElement;
                             if(!node||node.closest('#tvzoa-bottom-pager'))return;
                             var changed=Array.from(r.addedNodes).concat(Array.from(r.removedNodes));
                             if(!isPlayer){
+                                if(posterOnlyMutation(node,changed)){
+                                    // 포스터 내부 또는 새 카드 변경: 배치/리모컨 포커스 속성만 갱신한다.
+                                    var card=node.closest('.card');
+                                    if(card)collectPosterLinks(card,touchedPosters);
+                                    changed.forEach(function(n){collectPosterLinks(n,touchedPosters);});
+                                    return;
+                                }
+                                changed.forEach(function(n){collectPosterLinks(n,touchedPosters);});
                                 // 뒤늦게 생긴 일반 목록 제목도 다음 화면 그리기 전에 제거한다.
                                 if(node.matches(tvzoaHeadingSelector))tvzoaHideListHeading(node);
                                 var marked=node.parentElement&&node.parentElement.closest('[data-tvzoa-list-heading="1"]');
@@ -3898,6 +3944,13 @@ class MainActivity : AppCompatActivity() {
                             if(node.closest('.mac-player-container'))return;
                             if(changed.some(function(n){return n.nodeType===1;}))full=true;
                         });
+                        if(touchedPosters&&touchedPosters.size){
+                            configurePosterCards(Array.from(touchedPosters));
+                            // 첫 HTML에는 페이지 정보만 있고 카드가 나중에 들어오는 경우에도 하단 페이저는 유지한다.
+                            var state=window.__tvzoaPageState;
+                            if(!full && state && state[1]>1 && !document.getElementById('tvzoa-bottom-pager'))
+                                updateBottomPager(state[0],state[1]);
+                        }
                         if(touchedForms)touchedForms.forEach(function(f){if(document.documentElement.contains(f))tvzoaUpdateSearchForm(f,true);});
                         if(full)scheduleClean();
                         else if(playerChanged)schedulePlayerRefresh();
