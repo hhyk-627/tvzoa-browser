@@ -113,6 +113,8 @@ class MainActivity : AppCompatActivity() {
     private var tvHistoryMenu: Button? = null
     private var tvSettingsMenu: Button? = null
     private var tvExitMenu: Button? = null
+    private var fireViewportScale = 0f
+    private var fireViewportRefreshSerial = 0
     private var explicitExitRequested = false
     private var tvClock: LinearLayout? = null
     private var clockTime: TextView? = null
@@ -394,15 +396,38 @@ class MainActivity : AppCompatActivity() {
         (android.os.Build.MANUFACTURER.equals("Amazon", ignoreCase = true) ||
             android.os.Build.MODEL.startsWith("AFT", ignoreCase = true))
 
+    @Suppress("DEPRECATION")
+    private fun currentFireViewportScale(view: WebView?): Float {
+        if (!isFireTv() || view == null) return 0f
+        // getScale() is only a legacy fallback; onScaleChanged supplies the actual page zoom.
+        val scale = if (fireViewportScale > 0f) fireViewportScale else view.scale
+        return if (scale.isFinite() && scale > 0f) scale else 0f
+    }
+
     private fun refreshFirePlayerViewport() {
         if (!isFireTv() || !currentMainPageIsPlayer || customView != null || isFinishing || isDestroyed) return
         val wv = webView ?: return
         if (wv.width <= 0 || wv.height <= 0) return
         val generation = pageGeneration
-        wv.evaluateJavascript("window.__tvzoaFireResize && window.__tvzoaFireResize(${wv.width},${wv.height});") {
+        val scale = currentFireViewportScale(wv)
+        wv.evaluateJavascript("window.__tvzoaFireResize && window.__tvzoaFireResize(${wv.width},${wv.height},$scale);") {
             if (generation == pageGeneration && currentMainPageIsPlayer && customView == null)
                 wv.postInvalidateOnAnimation()
         }
+    }
+
+    // Native toolbar / WebView viewport and compositor can settle in separate frames on Fire OS.
+    // Only these bounded transition checks are added; no continuous polling or player reload.
+    private fun settleFirePlayerViewport() {
+        if (!isFireTv() || !currentMainPageIsPlayer || customView != null || isFinishing || isDestroyed) return
+        val wv = webView ?: return
+        val serial = ++fireViewportRefreshSerial
+        val generation = pageGeneration
+        refreshFirePlayerViewport()
+        for (delay in longArrayOf(120L, 350L)) wv.postDelayed({
+            if (serial == fireViewportRefreshSerial && generation == pageGeneration && wv === webView)
+                refreshFirePlayerViewport()
+        }, delay)
     }
 
     private fun showExitDialog() {
@@ -538,8 +563,8 @@ class MainActivity : AppCompatActivity() {
             body.addView(duplicate)
         }
         rail.addView(item("시청기록") { showWatchHistory() })
-        rail.addView(item("설정") { showTabletSettings() })
         rail.addView(item("앱 종료") { showExitDialog() })
+        rail.addView(item("설정") { showTabletSettings() })
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, -1, 1f)
@@ -735,7 +760,7 @@ class MainActivity : AppCompatActivity() {
         tvHistoryMenu = history
         tvSettingsMenu = settings
         tvExitMenu = exit
-        val menus = listOf(searchMenu, btnMenuAll, btnMenuMovie, btnMenuDrama, btnMenuEnt, btnMenuDoc, history, settings, exit)
+        val menus = listOf(searchMenu, btnMenuAll, btnMenuMovie, btnMenuDrama, btnMenuEnt, btnMenuDoc, history, exit, settings)
         for ((index, button) in menus.withIndex()) {
             button.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40)).apply {
                 bottomMargin = dp(2)
@@ -1262,7 +1287,7 @@ class MainActivity : AppCompatActivity() {
                 finish()
                 if (listReadyGeneration == generation) return@injectCleanerAndAdSkipper
                 listReadyGeneration = generation
-                if (currentMainPageIsPlayer) refreshFirePlayerViewport()
+                if (currentMainPageIsPlayer) settleFirePlayerViewport()
                 if (!currentMainPageIsPlayer && isTvDevice() && pendingPosterFocus)
                     focusCategoryPoster(posterFocusGeneration, onFinished = { revealCleanList(wv, generation) })
                 else revealCleanList(wv, generation)
@@ -1581,12 +1606,13 @@ class MainActivity : AppCompatActivity() {
 
                 document.documentElement.style.setProperty('overflow', 'hidden', 'important');
                 document.body.style.setProperty('overflow', 'hidden', 'important');
-                if ($fire && window.__tvzoaFireResize) {
+                if ($fire) {
+                    document.documentElement.classList.add('tvzoa-fire-player');
                     // 고정 위치 영상이 이전 플레이어의 clip/transform에 갇히지 않게 한다.
                     for(var p=target.parentElement;p && p!==document.body;p=p.parentElement)
                         p.classList.add('tvzoa-fire-full-parent');
                     window.scrollTo(0,0);
-                    window.__tvzoaFireResize();
+                    if(window.__tvzoaFireResize) window.__tvzoaFireResize();
                 }
                 return 'EXPANDED';
             })();
@@ -1602,7 +1628,7 @@ class MainActivity : AppCompatActivity() {
                 phoneHistoryRow?.visibility = View.GONE
                 tabletRail?.visibility = View.GONE
                 playerControlBar.visibility = View.GONE
-                if (fire) wv.post { refreshFirePlayerViewport() }
+                if (fire) wv.post { settleFirePlayerViewport() }
                 if (!isTvDevice() && !isTabletDevice) requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 syncFullscreenBars()
                 updateScreenAwake()
@@ -1658,7 +1684,7 @@ class MainActivity : AppCompatActivity() {
         syncFullscreenBars()
         updateScreenAwake()
         wv.evaluateJavascript(js) {
-            if (isFireTv()) wv.post { refreshFirePlayerViewport() }
+            if (isFireTv()) wv.post { settleFirePlayerViewport() }
             if (restorePosition) {
                 if (isTvDevice()) wv.post {
                     wv.scrollTo(0, 0)
@@ -1688,7 +1714,7 @@ class MainActivity : AppCompatActivity() {
         syncFullscreenBars()
         updateScreenAwake()
         updatePlayerBarVisibility(currentMainPageIsPlayer)
-        if (isFireTv()) webView?.post { refreshFirePlayerViewport() }
+        if (isFireTv()) webView?.post { settleFirePlayerViewport() }
         if (isTabletDevice) syncTabletLayout()
         if (restorePosition) {
             if (isTvDevice()) focusFullscreenControl()
@@ -1830,7 +1856,7 @@ class MainActivity : AppCompatActivity() {
                 btnVideoFullscreen.requestFocus()
                 return true
             }
-            val rail: List<View?> = listOf(tvSearchMenu, btnMenuAll, btnMenuMovie, btnMenuDrama, btnMenuEnt, btnMenuDoc, tvHistoryMenu, tvSettingsMenu, tvExitMenu)
+            val rail: List<View?> = listOf(tvSearchMenu, btnMenuAll, btnMenuMovie, btnMenuDrama, btnMenuEnt, btnMenuDoc, tvHistoryMenu, tvExitMenu, tvSettingsMenu)
             if (focused in rail && key in listOf(KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN)) {
                 pendingPosterFocus = false
                 posterFocusGeneration++
@@ -2496,6 +2522,14 @@ class MainActivity : AppCompatActivity() {
                 return true
             }
 
+            override fun onScaleChanged(view: WebView?, oldScale: Float, newScale: Float) {
+                super.onScaleChanged(view, oldScale, newScale)
+                if (isFireTv() && newScale.isFinite() && newScale > 0f) {
+                    fireViewportScale = newScale
+                    if (currentMainPageIsPlayer) view?.post { refreshFirePlayerViewport() }
+                }
+            }
+
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 // 콜백을 거치지 않은 예외적인 외부 메인 프레임 이동도 차단한다.
@@ -2507,6 +2541,7 @@ class MainActivity : AppCompatActivity() {
                     return
                 }
                 pageGeneration++
+                if (isFireTv()) { fireViewportScale = 0f; fireViewportRefreshSerial++ }
                 listReadyGeneration = -1L
                 cleanInFlightGeneration = -1L
                 cancelTvSeek()
@@ -2796,13 +2831,13 @@ class MainActivity : AppCompatActivity() {
                         html.tvzoa-tv.tvzoa-fire-player:not(.tvzoa-expanded) .mac-player-container.tvzoa-player-split {
                             display:flex !important;flex-direction:row !important;flex-wrap:nowrap !important;
                             gap:0 !important;align-items:flex-start !important;justify-content:flex-start !important;
-                            width:100% !important;max-width:100% !important;min-width:0 !important;
+                            width:var(--tvzoa-fire-w,100%) !important;max-width:100% !important;min-width:0 !important;
                             margin:0 !important;padding:10px !important;box-sizing:border-box !important;
                             overflow:visible !important;border:0 !important;transform:none !important;
                         }
                         html.tvzoa-tv.tvzoa-fire-player:not(.tvzoa-expanded) .tvzoa-player-split .mac-player-box {
-                            flex:0 0 auto !important;width:var(--tvzoa-fire-video-w,68%) !important;
-                            max-width:100% !important;min-width:0 !important;
+                            flex:0 1 calc(70% - 8.4px) !important;width:calc(70% - 8.4px) !important;
+                            max-width:70% !important;min-width:0 !important;
                             height:var(--tvzoa-fire-video-h,56vh) !important;min-height:0 !important;max-height:none !important;
                             margin:0 12px 0 0 !important;padding:0 !important;border:0 !important;
                             box-sizing:border-box !important;position:relative !important;aspect-ratio:auto !important;
@@ -2819,7 +2854,7 @@ class MainActivity : AppCompatActivity() {
                             transform:none !important;clip-path:none !important;filter:none !important;
                         }
                         html.tvzoa-tv.tvzoa-fire-player:not(.tvzoa-expanded) .tvzoa-player-split .mac-info-box {
-                            flex:0 0 auto !important;width:var(--tvzoa-fire-list-w,calc(32% - 12px)) !important;
+                            flex:1 1 0% !important;width:0 !important;
                             max-width:100% !important;min-width:0 !important;
                             height:var(--tvzoa-fire-list-h,calc(100vh - 20px)) !important;max-height:none !important;
                             box-sizing:border-box !important;overflow-x:hidden !important;overflow-y:auto !important;
@@ -2838,10 +2873,16 @@ class MainActivity : AppCompatActivity() {
                         }
                         html.tvzoa-fire-player.tvzoa-expanded,html.tvzoa-fire-player.tvzoa-expanded body {
                             width:100% !important;height:100% !important;margin:0 !important;padding:0 !important;
-                            overflow:hidden !important;background:#000 !important;
+                            overflow:hidden !important;background:#000 !important;transform:none !important;
+                        }
+                        html.tvzoa-fire-player.tvzoa-expanded body::before {
+                            content:'' !important;display:block !important;position:fixed !important;
+                            top:0 !important;right:0 !important;bottom:0 !important;left:0 !important;
+                            background:#000 !important;z-index:2147483646 !important;pointer-events:none !important;
                         }
                         html.tvzoa-fire-player.tvzoa-expanded .tvzoa-fire-full-parent {
                             position:static !important;z-index:auto !important;overflow:visible !important;
+                            max-height:none !important;max-width:none !important;
                             transform:none !important;perspective:none !important;filter:none !important;
                             contain:none !important;clip-path:none !important;border-radius:0 !important;
                             will-change:auto !important;
@@ -3110,6 +3151,7 @@ class MainActivity : AppCompatActivity() {
         val fire = isFireTv()
         val nativeWidth = view?.width ?: 0
         val nativeHeight = view?.height ?: 0
+        val nativeScale = currentFireViewportScale(view)
         val js = """
             (function() {
                 if (!document.documentElement || !document.body) return 'WAIT';
@@ -3333,27 +3375,66 @@ class MainActivity : AppCompatActivity() {
                     var root=document.documentElement;
                     root.classList.add('tvzoa-fire-player');
                     if (!window.__tvzoaFireResize) {
-                        // 사이트 viewport/텍스트 확대가 영상과 회차 영역을 화면 밖으로 밀지 않게 한다.
                         var viewport=document.querySelector('meta[name="viewport"]');
                         if(!viewport && document.head){viewport=document.createElement('meta');viewport.name='viewport';document.head.appendChild(viewport);}
-                        if(viewport) viewport.setAttribute('content','width=device-width, initial-scale=1');
-                        var physicalWidth=0,physicalHeight=0;
+                        if(viewport) viewport.setAttribute('content','width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no');
+                        var physicalWidth=0,physicalHeight=0,pageScale=0;
+                        function valid(v){return typeof v==='number' && isFinite(v) && v>0;}
                         function px(name,value){
                             var v=Math.max(1,Math.floor(value))+'px';
                             if(root.style.getPropertyValue(name)!==v) root.style.setProperty(name,v);
                         }
-                        window.__tvzoaFireResize=function(w,h){
+                        function fireViewportBounds(pw,ph,scale){
+                            var vv=window.visualViewport;
+                            var hasNative=valid(pw)&&valid(ph);
+                            var hasVisual=vv&&vv.width>100&&vv.height>100;
+                            var width=0,height=0,left=0,top=0;
+                            // visualViewport is the visible CSS area, not the potentially oversized layout viewport.
+                            // Ignore one transitional visualViewport sample if its aspect disagrees with native bounds.
+                            if(hasVisual && (!hasNative || Math.abs((vv.width/vv.height)/(pw/ph)-1)<0.035)){
+                                width=vv.width;height=vv.height;
+                                left=valid(vv.offsetLeft)?vv.offsetLeft:0;top=valid(vv.offsetTop)?vv.offsetTop:0;
+                                // Uniform stale viewport dimensions can have the correct aspect but the wrong zoom.
+                                // Prefer the smaller visible rectangle until the native scale and viewport agree.
+                                if(hasNative&&valid(scale)&&pw/scale<width*0.97){
+                                    width=pw/scale;height=ph/scale;
+                                }
+                            }else if(hasNative&&valid(scale)){
+                                // Older Fire WebViews: real page scale includes zoom; DPR alone does not.
+                                width=pw/scale;height=ph/scale;
+                            }else if(hasNative&&hasVisual){
+                                // Width often settles first when the native playback bar disappears.
+                                width=vv.width;height=width*ph/pw;
+                            }else if(window.innerWidth>100&&window.innerHeight>100&&(!hasNative||Math.abs((window.innerWidth/window.innerHeight)/(pw/ph)-1)<0.035)){
+                                width=window.innerWidth;height=window.innerHeight;
+                            }else if(hasNative){
+                                var ratio=window.devicePixelRatio||1;width=pw/ratio;height=ph/ratio;
+                            }
+                            return {width:Math.floor(width),height:Math.floor(height),left:left,top:top};
+                        }
+                        window.__tvzoaFireResize=function(w,h,scale){
                             if(location.pathname.indexOf('play.php')===-1) return;
                             if(w>0 && h>0){physicalWidth=w;physicalHeight=h;}
-                            var ratio=window.devicePixelRatio||1;
-                            var width=Math.floor(physicalWidth>0 ? physicalWidth/ratio : (root.clientWidth||window.innerWidth));
-                            var height=Math.floor(physicalHeight>0 ? physicalHeight/ratio : window.innerHeight);
+                            if(valid(scale))pageScale=scale;
+                            var bounds=fireViewportBounds(physicalWidth,physicalHeight,pageScale);
+                            var width=bounds.width,height=bounds.height;
                             if(width<100||height<100) return;
                             if(root.classList.contains('tvzoa-expanded')){
                                 var video=window.__tvzoaFullscreenTarget;
                                 if(!video || !document.documentElement.contains(video)) return;
+                                // Do not move or reload the decoded video. Only its screen rectangle is corrected.
                                 var style=video.style;
-                                [['width',width+'px'],['height',height+'px'],['max-width',width+'px'],['max-height',height+'px'],
+                                var fitWidth=width,fitHeight=height;
+                                // Explicit contain geometry works even if an older compositor ignores object-fit.
+                                if(video.tagName==='VIDEO' && video.videoWidth>0 && video.videoHeight>0){
+                                    var aspect=video.videoWidth/video.videoHeight;
+                                    if(width/height>aspect) fitWidth=Math.floor(height*aspect);
+                                    else fitHeight=Math.floor(width/aspect);
+                                }
+                                var fitLeft=bounds.left+Math.floor((width-fitWidth)/2);
+                                var fitTop=bounds.top+Math.floor((height-fitHeight)/2);
+                                [['position','fixed'],['left',fitLeft+'px'],['top',fitTop+'px'],
+                                ['width',fitWidth+'px'],['height',fitHeight+'px'],['max-width',fitWidth+'px'],['max-height',fitHeight+'px'],
                                 ['min-width','0'],['min-height','0'],['object-fit','contain'],['object-position','50% 50%'],
                                 ['box-sizing','border-box'],['transform','none'],['border-radius','0'],['clip-path','none'],
                                 ['right','auto'],['bottom','auto']].forEach(function(pair){
@@ -3362,12 +3443,15 @@ class MainActivity : AppCompatActivity() {
                                 });
                                 return;
                             }
-                            var available=Math.max(2,width-32), videoWidth=Math.floor(available*0.70);
                             px('--tvzoa-fire-w',width);px('--tvzoa-fire-h',height);
-                            px('--tvzoa-fire-video-w',videoWidth);
-                            px('--tvzoa-fire-video-h',Math.min(videoWidth*9/16,height-20));
-                            px('--tvzoa-fire-list-w',available-videoWidth);
                             px('--tvzoa-fire-list-h',height-20);
+                            // Percent-based flex sizes allocate the remaining width to the episode list.
+                            // Measure the resulting box to keep its original 16:9 ratio even if a parent constrains it.
+                            var box=document.querySelector('.tvzoa-player-split .mac-player-box');
+                            var measured=box?box.getBoundingClientRect().width:0;
+                            var available=Math.max(2,width-32), expected=available*0.70;
+                            var videoWidth=measured>0&&measured<=expected+2 ? measured : expected;
+                            px('--tvzoa-fire-video-h',Math.min(videoWidth*9/16,height-20));
                         };
                         var resizePending=false;
                         function resizeSoon(){
@@ -3376,9 +3460,11 @@ class MainActivity : AppCompatActivity() {
                             requestAnimationFrame(function(){resizePending=false;window.__tvzoaFireResize();});
                         }
                         window.addEventListener('resize',resizeSoon);
-                        // 버퍼링 중 매 프레임 정리하지 않고 새 영상의 메타데이터가 준비된 시점만 재확인.
+                        if(window.visualViewport && window.visualViewport.addEventListener) window.visualViewport.addEventListener('resize',resizeSoon);
+                        // Only structural / metadata changes, not buffering frames, trigger layout.
                         document.addEventListener('loadedmetadata',resizeSoon,true);
-                        window.__tvzoaFireResize($nativeWidth,$nativeHeight);
+                        window.__tvzoaFireResize($nativeWidth,$nativeHeight,$nativeScale);
+                        resizeSoon();
                     } else window.__tvzoaFireResize();
                 }
 
