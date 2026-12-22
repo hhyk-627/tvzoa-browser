@@ -20,7 +20,8 @@
         android:icon="@mipmap/ic_tvzoa_launcher"
         android:label="TVZOA 심플"
         android:theme="@style/AppTheme"
-        android:usesCleartextTraffic="true">
+        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config">
 
         <activity
             android:name=".MainActivity"

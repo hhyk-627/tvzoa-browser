@@ -331,6 +331,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 기존 버전에서 저장한 HTTP 주소도 최초 연결 전에 HTTPS로 정리한다.
+        restoreHttpsSitePreference()
         setContentView(R.layout.activity_main)
 
         webViewContainer = findViewById(R.id.webViewContainer)
@@ -1271,12 +1273,35 @@ class MainActivity : AppCompatActivity() {
         return prefs.getString("home_url", defaultUrl) ?: defaultUrl
     }
 
-    private fun saveUrl(url: String) {
-        val formatted = if (url.startsWith("http://") || url.startsWith("https://")) {
-            url
-        } else {
-            "https://$url"
-        }
+    // 사용자 입력은 HTTPS만 허용한다. 기존 버전에서 보존된 HTTP 링크만
+    // HTTPS로 옮기며, 실패 시 HTTP로 재시도하지 않는다.
+    private fun normalizeHttpsUrl(raw: String, upgradeLegacy: Boolean = false): String? {
+        return try {
+            val input = raw.trim()
+            if (input.isEmpty()) return null
+            val text = if (input.contains("://")) input else "https://$input"
+            val parsed = java.net.URI(text)
+            val scheme = parsed.scheme?.lowercase() ?: return null
+            if (scheme != "https" && !(upgradeLegacy && scheme == "http")) return null
+            val host = parsed.host ?: return null
+            if (host.isBlank() || parsed.rawUserInfo != null ||
+                parsed.port == 0 || parsed.port > 65535 || parsed.isOpaque) return null
+            if (scheme == "https") return parsed.toASCIIString().replaceFirst(Regex("^https:", RegexOption.IGNORE_CASE), "https:")
+            // HTTP의 기본 포트(80)는 HTTPS 기본 포트로 변경한다.
+            val authority = host + if (parsed.port > 0 && parsed.port != 80) ":${parsed.port}" else ""
+            Uri.parse(text).buildUpon().scheme("https").encodedAuthority(authority).build().toString()
+        } catch (_: Exception) { null }
+    }
+
+    private fun restoreHttpsSitePreference() {
+        val prefs = getSharedPreferences("tv_browser_prefs", Context.MODE_PRIVATE)
+        val raw = prefs.getString("home_url", null) ?: return
+        val secure = normalizeHttpsUrl(raw, upgradeLegacy = true) ?: defaultUrl
+        if (raw != secure) prefs.edit().putString("home_url", secure).remove("search_form_info").apply()
+    }
+
+    private fun saveUrl(url: String): Boolean {
+        val formatted = normalizeHttpsUrl(url) ?: return false
         val previous = Uri.parse(getSavedUrl())
         val next = Uri.parse(formatted)
         val editor = getSharedPreferences("tv_browser_prefs", Context.MODE_PRIVATE)
@@ -1288,18 +1313,24 @@ class MainActivity : AppCompatActivity() {
         editor.apply()
         if (previous.scheme != next.scheme || previous.authority != next.authority)
             webView?.let { registerEarlyStyle(it) }
+        return true
     }
 
     private fun isCurrentSite(uri: Uri): Boolean {
         val home = Uri.parse(getSavedUrl())
         val homeHost = home.host?.lowercase() ?: return false
         val host = uri.host?.lowercase() ?: return false
-        return (uri.scheme == "https" || uri.scheme == "http") &&
+        return uri.scheme.equals("https", ignoreCase = true) &&
             uri.userInfo == null &&
+            (if (uri.port == -1) 443 else uri.port) == (if (home.port == -1) 443 else home.port) &&
             (host == homeHost || host.endsWith(".$homeHost"))
     }
 
     private fun loadSitePage(url: String) {
+        if (!isCurrentSite(Uri.parse(url))) {
+            Toast.makeText(this, "허용되지 않은 사이트 주소입니다. HTTPS 주소를 확인하세요.", Toast.LENGTH_SHORT).show()
+            return
+        }
         // 주소 감지는 앱 시작 및 앱의 목록 메뉴 이동에 한정한다.
         addressCheckPending = true
         if (isTvDevice() || (isTabletDevice && tabletSide)) {
@@ -2261,7 +2292,7 @@ class MainActivity : AppCompatActivity() {
                 if (formInfo != null) {
                     val action = formInfo.optString("action")
                     val paramName = formInfo.optString("param", "q")
-                    if (action.startsWith("http")) {
+                    if (isCurrentSite(Uri.parse(action))) {
                         val uri = Uri.parse(action).buildUpon()
                             .appendQueryParameter(paramName, query)
                             .build()
@@ -2280,13 +2311,13 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this)
             .setTitle("사이트 주소 변경")
-            .setMessage("새 주소를 입력하세요.")
+            .setMessage("새 HTTPS 주소를 입력하세요. 보안을 위해 HTTP 연결은 허용되지 않습니다.")
             .setView(input)
             .setPositiveButton("저장 및 이동") { _, _ ->
                 val newUrl = input.text.toString().trim()
                 if (newUrl.isNotEmpty()) {
-                    saveUrl(newUrl)
-                    loadSitePage(getSavedUrl())
+                    if (saveUrl(newUrl)) loadSitePage(getSavedUrl())
+                    else Toast.makeText(this, "올바른 HTTPS 사이트 주소를 입력하세요.", Toast.LENGTH_LONG).show()
                 }
             }
             .setNegativeButton("취소", null)
@@ -2340,7 +2371,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openWatchEntry(row: JSONObject) {
-        var uri = Uri.parse(row.optString("page"))
+        // 이전 시청기록의 HTTP 링크는 저장된 기록을 삭제하지 않고 HTTPS로만 재생한다.
+        val secureLink = normalizeHttpsUrl(row.optString("page"), upgradeLegacy = true)
+        if (secureLink == null) {
+            Toast.makeText(this, "안전하지 않은 시청기록 주소입니다.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        var uri = Uri.parse(secureLink)
         if (!isCurrentSite(uri)) {
             val verified = verifiedSiteMigrations[uri.host?.lowercase()]
             if (verified == null || Uri.parse(getSavedUrl()).host != verified) {
@@ -2350,7 +2387,7 @@ class MainActivity : AppCompatActivity() {
             val home = Uri.parse(getSavedUrl())
             uri = uri.buildUpon().scheme(home.scheme).authority(home.authority).build()
         }
-        if (uri.path?.contains("play.php") != true) return
+        if (!isCurrentSite(uri) || uri.path?.contains("play.php") != true) return
         pendingHistoryEpisode = row.optString("episode").takeIf { it.isNotBlank() }
         pendingHistoryPage = uri.toString()
         webView?.loadUrl(uri.toString())
@@ -2597,7 +2634,7 @@ class MainActivity : AppCompatActivity() {
             append(if (snapshot.active) "측정 중" else if (snapshot.started) "측정 종료" else "측정 전")
             append("\n\nHTTPS 요청 감지: ${snapshot.httpsObserved}")
             append("\nHTTP 요청 감지: ${snapshot.httpObserved}")
-            append("\n  기존 필터 차단: ${snapshot.httpFiltered}")
+            append("\n  HTTPS 전용 정책으로 차단: ${snapshot.httpFiltered}")
             append("\n  WebView에 전달: ${snapshot.httpPassed}")
             append("\nHTTP 메인 페이지 이동 감지: ${snapshot.httpMainNavigations}")
             append("\nHTTP 메인 페이지 리다이렉트 감지: ${snapshot.httpMainRedirects}")
@@ -2785,7 +2822,7 @@ class MainActivity : AppCompatActivity() {
             setGeolocationEnabled(false)
             setSupportMultipleWindows(false)
             javaScriptCanOpenWindowsAutomatically = false
-            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             useWideViewPort = true
             loadWithOverviewMode = false
         }
@@ -2798,6 +2835,12 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val uri = request?.url ?: return super.shouldInterceptRequest(view, request)
+                // OS 네트워크 정책 및 혼합 콘텐츠 차단에 더해 HTTP 요청을 직접 거부한다.
+                if (uri.scheme.equals("http", ignoreCase = true)) {
+                    if (httpAudit.isActive) httpAudit.recordResource(uri.scheme, uri.host, true)
+                    return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden",
+                        mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(ByteArray(0)))
+                }
                 val filtered = isBlockedAdRequest(uri)
                 if (httpAudit.isActive) httpAudit.recordResource(uri.scheme, uri.host, filtered)
                 if (filtered) {
@@ -2819,8 +2862,10 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val targetUri = request.url
-                if (httpAudit.isActive && request.isRedirect && targetUri.scheme.equals("http", ignoreCase = true)) {
-                    httpAudit.recordMainRedirect()
+                if (targetUri.scheme.equals("http", ignoreCase = true)) {
+                    if (httpAudit.isActive && request.isRedirect) httpAudit.recordMainRedirect()
+                    Toast.makeText(this@MainActivity, "보안을 위해 HTTP 연결이 차단되었습니다.", Toast.LENGTH_SHORT).show()
+                    return true
                 }
                 if (isCurrentSite(targetUri)) return false
 
@@ -3363,7 +3408,7 @@ class MainActivity : AppCompatActivity() {
         val uri = Uri.parse(getSavedUrl())
         val scheme = uri.scheme?.lowercase() ?: return
         val host = uri.host?.lowercase() ?: return
-        if (scheme !in listOf("http", "https") || uri.userInfo != null || !host.matches(Regex("[a-z0-9.-]+"))) return
+        if (scheme != "https" || uri.userInfo != null || !host.matches(Regex("[a-z0-9.-]+"))) return
         val port = uri.port
         val origin = scheme + "://" + host + (if (port == -1 || (scheme == "https" && port == 443) || (scheme == "http" && port == 80)) "" else ":" + port)
         val tv = isTvDevice()
