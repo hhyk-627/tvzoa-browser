@@ -13,6 +13,7 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Bundle
 import android.os.SystemClock
 import android.text.InputType
@@ -26,6 +27,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -48,6 +50,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.ScriptHandler
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import androidx.webkit.WebSettingsCompat
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 
@@ -130,6 +133,7 @@ class MainActivity : AppCompatActivity() {
     private var explicitExitRequested = false
     private val appUpdater = lazy { TvzoaUpdater(this, isTvDevice() || (isTabletDevice && tabletSide)) }
     private var updateDialog: AlertDialog? = null
+    private val httpAudit = HttpRequestAudit()
     private var tvClock: LinearLayout? = null
     private var clockTime: TextView? = null
     private var clockDate: TextView? = null
@@ -2587,10 +2591,45 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
+    private fun showHttpAuditDialog() {
+        val snapshot = httpAudit.snapshot()
+        val message = buildString {
+            append(if (snapshot.active) "측정 중" else if (snapshot.started) "측정 종료" else "측정 전")
+            append("\n\nHTTPS 요청 감지: ${snapshot.httpsObserved}")
+            append("\nHTTP 요청 감지: ${snapshot.httpObserved}")
+            append("\n  기존 필터 차단: ${snapshot.httpFiltered}")
+            append("\n  WebView에 전달: ${snapshot.httpPassed}")
+            append("\nHTTP 메인 페이지 이동 감지: ${snapshot.httpMainNavigations}")
+            append("\nHTTP 메인 페이지 리다이렉트 감지: ${snapshot.httpMainRedirects}")
+            if (snapshot.hosts.isNotEmpty()) {
+                append("\n\n전달된 HTTP 호스트 (최대 8개):")
+                snapshot.hosts.forEach { append("\n").append(it) }
+            }
+            append("\n\n측정 시작 후 메뉴 이동과 영상 재생을 테스트하고, 다시 이 화면에서 측정 종료를 누르세요.")
+            append("\n요청 감지 수이며 실제 전송 성공 및 전체 네트워크 트래픽을 뜻하지 않습니다. 호스트 외 URL/개인정보는 저장하거나 전송하지 않습니다. 앱을 종료하면 초기화됩니다.")
+        }
+        val builder = AlertDialog.Builder(this)
+            .setTitle("HTTP 연결 점검")
+            .setMessage(message)
+            .setNegativeButton("닫기", null)
+        if (snapshot.active) {
+            builder.setPositiveButton("측정 종료") { _, _ ->
+                httpAudit.stop()
+                showHttpAuditDialog()
+            }
+        } else {
+            builder.setPositiveButton("새 측정 시작") { _, _ ->
+                httpAudit.start()
+                Toast.makeText(this, "측정 시작: 포스터 목록과 영상을 테스트하세요.", Toast.LENGTH_LONG).show()
+            }
+        }
+        builder.show()
+    }
+
     private fun showTvSettings() {
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (_: Exception) { "" }
         val dialog = AlertDialog.Builder(this).setTitle("설정")
-            .setItems(arrayOf("앱 업데이트 · " + version, "날짜 및 시간", "사이트 주소 변경", "캐시 지우기", "앱 정보 · " + version)) { _, index ->
+            .setItems(arrayOf("앱 업데이트 · " + version, "날짜 및 시간", "사이트 주소 변경", "캐시 지우기", "앱 정보 · " + version, "HTTP 연결 점검")) { _, index ->
                 when (index) {
                     0 -> showAppUpdateDialog()
                     1 -> showClockSettings()
@@ -2605,6 +2644,7 @@ class MainActivity : AppCompatActivity() {
                     4 -> AlertDialog.Builder(this).setTitle("TVZOA")
                         .setMessage("버전 " + version + "\n현재 사이트: " + getSavedUrl())
                         .setPositiveButton("확인", null).show()
+                    5 -> showHttpAuditDialog()
                 }
             }.setNegativeButton("닫기", null).show()
         styleSettingsList(dialog)
@@ -2717,7 +2757,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
+    @Suppress("DEPRECATION")
     private fun setupWebView(wv: WebView) {
+        WebView.setWebContentsDebuggingEnabled(false)
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
             setAcceptThirdPartyCookies(wv, true)
@@ -2735,6 +2777,11 @@ class MainActivity : AppCompatActivity() {
             mediaPlaybackRequiresUserGesture = false
             allowFileAccess = false
             allowContentAccess = false
+            allowFileAccessFromFileURLs = false
+            allowUniversalAccessFromFileURLs = false
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.SAFE_BROWSING_ENABLE)) {
+                WebSettingsCompat.setSafeBrowsingEnabled(this, true)
+            }
             setGeolocationEnabled(false)
             setSupportMultipleWindows(false)
             javaScriptCanOpenWindowsAutomatically = false
@@ -2751,7 +2798,9 @@ class MainActivity : AppCompatActivity() {
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val uri = request?.url ?: return super.shouldInterceptRequest(view, request)
-                if (isBlockedAdRequest(uri)) {
+                val filtered = isBlockedAdRequest(uri)
+                if (httpAudit.isActive) httpAudit.recordResource(uri.scheme, uri.host, filtered)
+                if (filtered) {
                     return WebResourceResponse(
                         "text/plain",
                         "UTF-8",
@@ -2770,6 +2819,9 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val targetUri = request.url
+                if (httpAudit.isActive && request.isRedirect && targetUri.scheme.equals("http", ignoreCase = true)) {
+                    httpAudit.recordMainRedirect()
+                }
                 if (isCurrentSite(targetUri)) return false
 
                 // 서버에서 직접 보낸 HTTP 리다이렉트만 주소 변경 후보로 처리.
@@ -2805,6 +2857,9 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                if (httpAudit.isActive && url != null && Uri.parse(url).scheme.equals("http", ignoreCase = true)) {
+                    httpAudit.recordMainNavigation()
+                }
                 // 콜백을 거치지 않은 예외적인 외부 메인 프레임 이동도 차단한다.
                 if (url != null && !isCurrentSite(Uri.parse(url))) {
                     addressCheckPending = false
@@ -2848,6 +2903,11 @@ class MainActivity : AppCompatActivity() {
                 topProgressBar.visibility = View.VISIBLE
                 // 스마트폰/태블릿 상단 메뉴도 TV처럼 정리 전 원본 웹 메뉴를 노출하지 않는다.
                 beginListGate(pageGeneration)
+            }
+
+            // Never proceed past a TLS certificate validation error.
+            override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+                handler?.cancel()
             }
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: android.webkit.WebResourceError?) {
