@@ -26,7 +26,7 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
+import android.webkit.JsPromptResult
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -48,6 +48,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.webkit.ScriptHandler
+import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import androidx.webkit.WebSettingsCompat
@@ -123,6 +124,12 @@ class MainActivity : AppCompatActivity() {
     private var tabletLayoutGeneration = 0
     private var phoneHistoryRow: LinearLayout? = null
     private var currentMainUrl: String? = null
+    private val secureMessageName = "TvzoaNativeMessages"
+    private val securePromptName = "TVZOA_NATIVE_MESSAGE_V1"
+    private var bridgeListenerRegistered = false
+    private var bridgeOriginKey: String? = null
+    private var bridgePageToken: String? = null
+    private var bridgePromptForPage = false
     private var phoneListTopPending = false
     private var phoneRestoreGeneration = 0
     private var tvHistoryMenu: Button? = null
@@ -277,6 +284,8 @@ class MainActivity : AppCompatActivity() {
         endListGate(pageGeneration)
         earlyStyleHandler?.remove()
         earlyStyleHandler = null
+        bridgePageToken = null
+        webView?.let { removeSecureBridgeListener(it) }
         if (explicitExitRequested) {
             val wv = webView
             webView = null
@@ -1311,8 +1320,13 @@ class MainActivity : AppCompatActivity() {
             editor.remove("search_form_info")
         }
         editor.apply()
-        if (previous.scheme != next.scheme || previous.authority != next.authority)
-            webView?.let { registerEarlyStyle(it) }
+        if (previous.scheme != next.scheme || previous.authority != next.authority) {
+            bridgePageToken = null
+            webView?.let {
+                registerSecureBridgeListener(it)
+                registerEarlyStyle(it)
+            }
+        }
         return true
     }
 
@@ -2687,62 +2701,112 @@ class MainActivity : AppCompatActivity() {
         styleSettingsList(dialog)
     }
 
-    inner class WebAppBridge {
-        @JavascriptInterface
-        fun onWatchHistoryRecord(payload: String) {
-            runOnUiThread { recordWatchHistory(payload) }
-        }
+    // Exact HTTPS origin comparison, with default ports normalized.
+    private fun secureBridgeOrigin(uri: Uri): String? {
+        if (!uri.scheme.equals("https", ignoreCase = true) || uri.userInfo != null) return null
+        val host = uri.host?.lowercase() ?: return null
+        if (host.isBlank() || uri.port == 0 || uri.port > 65535) return null
+        val authority = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+        return "https://" + authority + if (uri.port == -1 || uri.port == 443) "" else ":${uri.port}"
+    }
 
-        @JavascriptInterface
-        fun onPageRequested(page: Int) {
-            runOnUiThread {
-                if (!isExpandedFullscreen && customView == null && !currentMainPageIsPlayer && page in 1..totalPageNum && page != currentPageNum)
-                    navigateToPage(page)
-            }
+    private fun removeSecureBridgeListener(wv: WebView) {
+        if (bridgeListenerRegistered) {
+            try { WebViewCompat.removeWebMessageListener(wv, secureMessageName) } catch (_: Exception) {}
         }
+        bridgeListenerRegistered = false
+        bridgeOriginKey = null
+    }
 
-        @JavascriptInterface
-        fun onPageJumpRequested() {
-            runOnUiThread { if (!isExpandedFullscreen && customView == null && !currentMainPageIsPlayer && totalPageNum > 1) showPageJumpDialog() }
+    private fun registerSecureBridgeListener(wv: WebView) {
+        val home = Uri.parse(getSavedUrl())
+        val origin = secureBridgeOrigin(home)
+        if (bridgeListenerRegistered && bridgeOriginKey == origin) return
+        removeSecureBridgeListener(wv)
+        if (origin == null || !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
+        val origins = mutableSetOf(origin)
+        val host = home.host?.lowercase().orEmpty()
+        // Keep already-supported site subdomains, not unrelated external origins.
+        if (host.matches(Regex("[a-z0-9.-]+\\.[a-z]{2,}")) && !host.contains("..")) {
+            val port = if (home.port == -1 || home.port == 443) "" else ":${home.port}"
+            origins.add("https://*.$host$port")
         }
-
-        @JavascriptInterface
-        fun onSearchFormExtracted(jsonStr: String) {
-            saveSearchFormInfo(jsonStr)
-        }
-
-        @JavascriptInterface
-        fun onPlayerStateChanged(hasPlayer: Boolean) {
-            runOnUiThread {
-                if (hasPlayer == currentMainPageIsPlayer) updatePlayerBarVisibility(hasPlayer)
-            }
-        }
-
-        @JavascriptInterface
-        fun onPaginationStateChanged(current: Int, total: Int) {
-            updatePaginationState(current, total)
-        }
-
-        @JavascriptInterface
-        fun onWebViewLeftReached() {
-            runOnUiThread {
-                if (isTvDevice() && topMenuBar.visibility == View.VISIBLE) focusSidebar()
-            }
-        }
-
-        @JavascriptInterface
-        fun onEpisodeSelected() {
-            runOnUiThread {
-                if (isTvDevice() && !isExpandedFullscreen && customView == null &&
-                    playerControlBar.visibility == View.VISIBLE) {
-                    focusFullscreenControl()
+        try {
+            WebViewCompat.addWebMessageListener(wv, secureMessageName, origins) { view, message, source, mainFrame, _ ->
+                if (mainFrame && !bridgePromptForPage && message.type == WebMessageCompat.TYPE_STRING) {
+                    acceptSecureBridgeMessage(view, source, message.data)
                 }
             }
+            bridgeListenerRegistered = true
+            bridgeOriginKey = origin
+        } catch (_: Exception) {
+            // Some older Fire TV WebView builds lack a working message listener.
+            // A validated prompt transport is used instead; never install a Java object.
+            try { WebViewCompat.removeWebMessageListener(wv, secureMessageName) } catch (_: Exception) {}
+            bridgeListenerRegistered = false
+            bridgeOriginKey = null
         }
+    }
 
-        @JavascriptInterface
-        fun onWebViewTopReached() {
-            runOnUiThread {
+    private fun acceptSecureBridgeMessage(view: WebView, source: Uri, raw: String?) {
+        if (view !== webView || isFinishing || isDestroyed || raw == null || raw.length > 16384) return
+        val token = bridgePageToken ?: return
+        val top = view.url?.let { Uri.parse(it) } ?: return
+        val active = currentMainUrl?.let { Uri.parse(it) } ?: return
+        val origin = secureBridgeOrigin(top) ?: return
+        if (!isCurrentSite(top) || !isCurrentSite(active) || !isCurrentSite(source) ||
+            secureBridgeOrigin(source) != origin || secureBridgeOrigin(active) != origin) return
+        val call = SecureBridgeCall.parse(raw, token) ?: return
+        val args = call.args
+        fun intAt(index: Int): Int? {
+            val n = args.opt(index) as? Number ?: return null
+            val d = n.toDouble()
+            return if (d in 1.0..Int.MAX_VALUE.toDouble() && d == d.toInt().toDouble()) d.toInt() else null
+        }
+        fun textAt(index: Int, limit: Int): String? =
+            (args.opt(index) as? String)?.takeIf { it.length <= limit }
+        when (call.action) {
+            "onWatchHistoryRecord" -> textAt(0, 8192)?.let { recordWatchHistory(it) }
+            "onPageRequested" -> {
+                val page = intAt(0) ?: return
+                if (!isExpandedFullscreen && customView == null && !currentMainPageIsPlayer &&
+                    page in 1..totalPageNum && page != currentPageNum) navigateToPage(page)
+            }
+            "onPageJumpRequested" -> {
+                if (!isExpandedFullscreen && customView == null && !currentMainPageIsPlayer && totalPageNum > 1)
+                    showPageJumpDialog()
+            }
+            "onSearchFormExtracted" -> {
+                val payload = textAt(0, 4096) ?: return
+                try {
+                    val form = JSONObject(payload)
+                    val action = form.opt("action") as? String ?: return
+                    val param = form.opt("param") as? String ?: return
+                    if (action.length in 1..2048 && param.length in 1..128 &&
+                        param.none { it.isISOControl() } && param.isNotBlank() &&
+                        isCurrentSite(Uri.parse(action))) {
+                        // Only retain the two supported fields.
+                        saveSearchFormInfo(JSONObject().put("action", action).put("param", param).toString())
+                    }
+                } catch (_: Exception) {}
+            }
+            "onPlayerStateChanged" -> {
+                val hasPlayer = args.opt(0) as? Boolean ?: return
+                if (hasPlayer == currentMainPageIsPlayer) updatePlayerBarVisibility(hasPlayer)
+            }
+            "onPaginationStateChanged" -> {
+                val current = intAt(0) ?: return
+                val total = intAt(1) ?: return
+                if (current <= total) updatePaginationState(current, total)
+            }
+            "onWebViewLeftReached" -> {
+                if (isTvDevice() && topMenuBar.visibility == View.VISIBLE) focusSidebar()
+            }
+            "onEpisodeSelected" -> {
+                if (isTvDevice() && !isExpandedFullscreen && customView == null &&
+                    playerControlBar.visibility == View.VISIBLE) focusFullscreenControl()
+            }
+            "onWebViewTopReached" -> {
                 when {
                     playerControlBar.visibility == View.VISIBLE -> focusFullscreenControl()
                     isTvDevice() && topSearchBar.visibility == View.VISIBLE && tvSearchOpen -> {
@@ -2802,7 +2866,7 @@ class MainActivity : AppCompatActivity() {
             setAcceptThirdPartyCookies(wv, true)
         }
 
-        wv.addJavascriptInterface(WebAppBridge(), "AndroidBridge")
+        registerSecureBridgeListener(wv)
 
         wv.setDownloadListener { _, _, _, _, _ ->
             Toast.makeText(this@MainActivity, "보안을 위해 파일 다운로드가 차단되었습니다.", Toast.LENGTH_SHORT).show()
@@ -2902,6 +2966,8 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                // Invalidate any message from the previous document before accepting the next.
+                bridgePageToken = null
                 if (httpAudit.isActive && url != null && Uri.parse(url).scheme.equals("http", ignoreCase = true)) {
                     httpAudit.recordMainNavigation()
                 }
@@ -2912,6 +2978,10 @@ class MainActivity : AppCompatActivity() {
                     topProgressBar.visibility = View.GONE
                     endListGate(pageGeneration)
                     return
+                }
+                if (url != null && view === webView) {
+                    bridgePageToken = java.util.UUID.randomUUID().toString()
+                    bridgePromptForPage = !bridgeListenerRegistered
                 }
                 pageGeneration++
                 if (isFireTv()) { fireViewportScale = 0f; fireViewportRefreshSerial++ }
@@ -2977,6 +3047,22 @@ class MainActivity : AppCompatActivity() {
         }
 
         wv.webChromeClient = object : WebChromeClient() {
+            override fun onJsPrompt(view: WebView?, url: String?, message: String?,
+                                    defaultValue: String?, result: JsPromptResult?): Boolean {
+                if (message != securePromptName) return super.onJsPrompt(view, url, message, defaultValue, result)
+                // The legacy transport is allowed only for this document and only with
+                // the same HTTPS origin and secret token as the main-frame injection.
+                // Confirm before dispatch so native WebView operations cannot reenter a suspended script.
+                result?.confirm("")
+                if (bridgePromptForPage && view != null && url != null &&
+                    defaultValue != null && defaultValue.length <= 16384) {
+                    view.post {
+                        if (bridgePromptForPage) acceptSecureBridgeMessage(view, Uri.parse(url), defaultValue)
+                    }
+                }
+                return true
+            }
+
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 if (newProgress in 1..99) {
                     topProgressBar.visibility = View.VISIBLE
@@ -3520,6 +3606,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun injectCleanerAndAdSkipper(view: WebView?, onReady: ((Boolean) -> Unit)? = null) {
+        val token = bridgePageToken
+        val origin = currentMainUrl?.let { secureBridgeOrigin(Uri.parse(it)) }
+        if (token == null || origin == null || view !== webView) {
+            onReady?.invoke(false)
+            return
+        }
+        val expectedGeneration = pageGeneration
+        val useMessageListener = !bridgePromptForPage
         val tv = isTvDevice()
         val tabletSideMode = isTabletDevice && tabletSide
         val tablet = isTabletDevice
@@ -3530,6 +3624,33 @@ class MainActivity : AppCompatActivity() {
         val js = """
             (function() {
                 if (!document.documentElement || !document.body) return 'WAIT';
+                if (window.top !== window || location.origin !== ${JSONObject.quote(origin)}) return 'WAIT';
+                var bridgeToken = ${JSONObject.quote(token)};
+                var bridgeUseMessage = $useMessageListener;
+                if (bridgeUseMessage && (!window.TvzoaNativeMessages ||
+                    typeof window.TvzoaNativeMessages.postMessage !== 'function')) return 'BRIDGE_UNAVAILABLE';
+                function sendNative(action, args) {
+                    if (window.top !== window || !bridgeToken) return;
+                    try {
+                        var data = JSON.stringify({token:bridgeToken, action:action, args:args});
+                        if (data.length > 16384) return;
+                        if (bridgeUseMessage) window.TvzoaNativeMessages.postMessage(data);
+                        else window.prompt('TVZOA_NATIVE_MESSAGE_V1', data);
+                    } catch (_) {}
+                }
+                // Kept local to the native-injected main-frame script. The website receives
+                // no globally exported Java object or Android callbacks.
+                var AndroidBridge = {
+                    onWatchHistoryRecord:function(v){sendNative('onWatchHistoryRecord',[v]);},
+                    onPageRequested:function(v){sendNative('onPageRequested',[v]);},
+                    onPageJumpRequested:function(){sendNative('onPageJumpRequested',[]);},
+                    onSearchFormExtracted:function(v){sendNative('onSearchFormExtracted',[v]);},
+                    onPlayerStateChanged:function(v){sendNative('onPlayerStateChanged',[v]);},
+                    onPaginationStateChanged:function(c,t){sendNative('onPaginationStateChanged',[c,t]);},
+                    onWebViewLeftReached:function(){sendNative('onWebViewLeftReached',[]);},
+                    onEpisodeSelected:function(){sendNative('onEpisodeSelected',[]);},
+                    onWebViewTopReached:function(){sendNative('onWebViewTopReached',[]);}
+                };
                 var tvMode = $tv;
                 var pageGeneration = $pageGeneration;
                 var tabletSideMode = $tabletSideMode;
@@ -3548,6 +3669,9 @@ class MainActivity : AppCompatActivity() {
                         document.querySelector('.mac-player-container .mac-info-box .mac-episode-grid .mac-ep-btn'))) return 'WAIT';
                 }
                 if (window.__tvzoaScheduleClean) {
+                    // Existing closures on a restored document must use its fresh native token.
+                    if (typeof window.__tvzoaRefreshBridge === 'function')
+                        window.__tvzoaRefreshBridge(bridgeToken, bridgeUseMessage);
                     // 뒤로가기 캐시 포함: 새 page generation만 동기 정리한 뒤 가림을 해제한다.
                     if (window.__tvzoaPageGeneration!==pageGeneration) {
                         window.__tvzoaPageGeneration=pageGeneration;
@@ -3557,6 +3681,9 @@ class MainActivity : AppCompatActivity() {
                     return 'READY';
                 }
                 window.__tvzoaPageGeneration=pageGeneration;
+                window.__tvzoaRefreshBridge=function(nextToken, nextMode){
+                    bridgeToken=nextToken;bridgeUseMessage=nextMode;
+                };
                 window.open = function() { return null; };
 
                 var styleId = 'tvzoa-clean-ui-style';
@@ -3658,7 +3785,7 @@ class MainActivity : AppCompatActivity() {
                     var name=(title ? title.textContent : document.title || '').trim();
                     var active=document.querySelector('.mac-ep-btn.active');
                     var ep=active ? (active.getAttribute('data-name') || (active.textContent || '').trim()) : '';
-                    if(!name || !window.AndroidBridge || !AndroidBridge.onWatchHistoryRecord) return;
+                    if(!name || !AndroidBridge || !AndroidBridge.onWatchHistoryRecord) return;
                     var key=location.href+'|'+ep;
                     if(window.__tvzoaLastHistoryKey===key) return;
                     window.__tvzoaLastHistoryKey=key;
@@ -3683,7 +3810,7 @@ class MainActivity : AppCompatActivity() {
                             btn.setAttribute('data-tvzoa-page-role',role);
                             btn.setAttribute('aria-label',({first:'맨 앞 페이지',prev:'이전 페이지',jump:'페이지 직접 이동',next:'다음 페이지',last:'맨 뒤 페이지'})[role]);
                             btn.addEventListener('click',function(){
-                                if(!window.AndroidBridge) return;
+                                if(!AndroidBridge) return;
                                 var c=Number(pager.dataset.current), t=Number(pager.dataset.total);
                                 if(role==='jump') AndroidBridge.onPageJumpRequested();
                                 else AndroidBridge.onPageRequested(role==='first'?1:role==='last'?t:c+(role==='prev'?-1:1));
@@ -3925,10 +4052,10 @@ class MainActivity : AppCompatActivity() {
                             var ph = (el.getAttribute('placeholder') || '');
                             var nm = (el.getAttribute('name') || '').toLowerCase();
                             if (ph.indexOf('검색') !== -1 || nm.indexOf('search') !== -1 || nm === 'q' || nm === 'keyword' || nm === 'stx') {
-                                if (window.AndroidBridge) {
+                                if (AndroidBridge) {
                                     window.__tvzoaSearchSent = true;
                                     var form = el.closest('form');
-                                    window.AndroidBridge.onSearchFormExtracted(JSON.stringify({
+                                    AndroidBridge.onSearchFormExtracted(JSON.stringify({
                                         action: form ? (form.action || location.origin + '/') : (location.origin + '/'),
                                         param: el.getAttribute('name') || 'q'
                                     }));
@@ -4040,13 +4167,13 @@ class MainActivity : AppCompatActivity() {
                     }
                     bindHistoryVideo();
                     var stateKey=curPage+'/'+totPage;
-                    if (window.AndroidBridge && window.AndroidBridge.onPaginationStateChanged && window.__tvzoaSentPage!==stateKey) {
+                    if (AndroidBridge && AndroidBridge.onPaginationStateChanged && window.__tvzoaSentPage!==stateKey) {
                         window.__tvzoaSentPage=stateKey;
-                        window.AndroidBridge.onPaginationStateChanged(curPage, totPage);
+                        AndroidBridge.onPaginationStateChanged(curPage, totPage);
                     }
-                    if (window.AndroidBridge && window.AndroidBridge.onPlayerStateChanged && window.__tvzoaSentPlayer!==hasPlayer) {
+                    if (AndroidBridge && AndroidBridge.onPlayerStateChanged && window.__tvzoaSentPlayer!==hasPlayer) {
                         window.__tvzoaSentPlayer=hasPlayer;
-                        window.AndroidBridge.onPlayerStateChanged(hasPlayer);
+                        AndroidBridge.onPlayerStateChanged(hasPlayer);
                     }
                 }
 
@@ -4145,7 +4272,7 @@ class MainActivity : AppCompatActivity() {
                         // Episode button은 div이므로 리모컨 OK를 한 번만 전달하고 원래 onclick을 보존한다.
                         document.addEventListener('click', function(e) {
                             var episode=e.target && e.target.closest && e.target.closest('.mac-ep-btn');
-                            if (episode && window.AndroidBridge && AndroidBridge.onEpisodeSelected) {
+                            if (episode && AndroidBridge && AndroidBridge.onEpisodeSelected) {
                                 setTimeout(function(){ AndroidBridge.onEpisodeSelected(); }, 0);
                             }
                         }, true);
@@ -4171,7 +4298,7 @@ class MainActivity : AppCompatActivity() {
                                     e.preventDefault();e.stopPropagation();
                                     if (k===40 && ei<episodes.length-1) focusTvItem(episodes[ei+1]);
                                     else if (k===38 && ei>0) focusTvItem(episodes[ei-1]);
-                                    else if ((k===37 || k===38 && ei===0) && window.AndroidBridge) {
+                                    else if ((k===37 || k===38 && ei===0) && AndroidBridge) {
                                         AndroidBridge.onWebViewTopReached();
                                     }
                                     return;
@@ -4189,7 +4316,7 @@ class MainActivity : AppCompatActivity() {
                                 var gi=rows.indexOf(grid), next=-1;
                                 e.preventDefault();e.stopPropagation();
                                 if (k===37) {
-                                    if (idx%columns===0) {if(window.AndroidBridge) AndroidBridge.onWebViewLeftReached();}
+                                    if (idx%columns===0) {if(AndroidBridge) AndroidBridge.onWebViewLeftReached();}
                                     else next=idx-1;
                                 } else if (k===39) {
                                     if (idx%columns<columns-1 && idx<posters.length-1) next=idx+1;
@@ -4202,7 +4329,7 @@ class MainActivity : AppCompatActivity() {
                                         if(!tvzoaSearchPage()) window.scrollTo(0,0);
                                         var filter=Array.from(document.querySelectorAll('form.filter-bar select')).find(isVisibleFocus);
                                         if (filter) focusTvItem(filter);
-                                        else if (window.AndroidBridge) AndroidBridge.onWebViewTopReached();
+                                        else if (AndroidBridge) AndroidBridge.onWebViewTopReached();
                                     }
                                 } else if (k===40) {
                                     if(idx+columns<posters.length) next=idx+columns;
@@ -4224,17 +4351,17 @@ class MainActivity : AppCompatActivity() {
                                 else if(k===38) {
                                     var all=Array.from(document.querySelectorAll('.tvzoa-poster-grid a.card-img-wrap')).filter(isVisibleFocus);
                                     focusTvItem(all[all.length-1]);
-                                } else if(k===37 && window.AndroidBridge) AndroidBridge.onWebViewLeftReached();
+                                } else if(k===37 && AndroidBridge) AndroidBridge.onWebViewLeftReached();
                                 return;
                             }
-                            if (el.closest('form.filter-bar') && k===38 && window.AndroidBridge) {
+                            if (el.closest('form.filter-bar') && k===38 && AndroidBridge) {
                                 e.preventDefault();e.stopPropagation();AndroidBridge.onWebViewTopReached();return;
                             }
                             if (el.closest('form.filter-bar') && k===40) {
                                 var first=Array.from(document.querySelectorAll('a.card-img-wrap[href*="play.php"]')).find(isVisibleFocus);
                                 if(first){e.preventDefault();e.stopPropagation();focusTvItem(first);return;}
                             }
-                            if (k===38 && window.scrollY<=30 && el.getBoundingClientRect().top<240 && window.AndroidBridge) {
+                            if (k===38 && window.scrollY<=30 && el.getBoundingClientRect().top<240 && AndroidBridge) {
                                 e.preventDefault();e.stopPropagation();AndroidBridge.onWebViewTopReached();
                             }
                         }, true);
@@ -4378,7 +4505,15 @@ class MainActivity : AppCompatActivity() {
             })();
         """.trimIndent()
 
-        view?.evaluateJavascript(js) { result -> onReady?.invoke(result == "\"READY\"") }
+        view?.evaluateJavascript(js) { result ->
+            // The listener may not have been injected into a redirect/restored page on
+            // some WebView versions. Switch only this document to the validated fallback.
+            if (result == "\"BRIDGE_UNAVAILABLE\"" && expectedGeneration == pageGeneration &&
+                bridgePageToken == token && view === webView) {
+                bridgePromptForPage = true
+            }
+            onReady?.invoke(result == "\"READY\"")
+        }
     }
 }
 // === END OF FILE ===
