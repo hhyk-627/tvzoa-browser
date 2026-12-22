@@ -468,7 +468,9 @@ class MainActivity : AppCompatActivity() {
         }, delay)
     }
 
+    private var exitDialog: AlertDialog? = null
     private fun showExitDialog() {
+        if (isFinishing || isDestroyed || exitDialog?.isShowing == true) return
         val dialog = AlertDialog.Builder(this).setTitle("앱 종료")
             .setMessage("앱을 종료하시겠습니까?")
             .setNegativeButton("취소", null)
@@ -479,6 +481,8 @@ class MainActivity : AppCompatActivity() {
                 webView?.onPause()
                 finish()
             }.create()
+        exitDialog = dialog
+        dialog.setOnDismissListener { if (exitDialog === dialog) exitDialog = null }
         dialog.setOnShowListener {
             dialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).requestFocus()
         }
@@ -2097,8 +2101,9 @@ class MainActivity : AppCompatActivity() {
         wv.postDelayed({ attempt(0) }, 180L)
     }
 
-    private fun backToPhoneList(): Boolean {
-        if (isTvDevice() || !currentMainPageIsPlayer) return false
+    // Return to the most recent actual list, skipping intermediate episodes on every device.
+    private fun backToWorkList(): Boolean {
+        if (!currentMainPageIsPlayer) return false
         val wv = webView ?: return false
         val stack = wv.copyBackForwardList()
         for (i in stack.currentIndex - 1 downTo 0) {
@@ -2125,11 +2130,10 @@ class MainActivity : AppCompatActivity() {
                         topSearchBar.visibility = View.GONE
                         if (isTvDevice()) focusSidebar() else updatePhoneChrome()
                     }
-                    backToPhoneList() -> Unit
-                    webView?.canGoBack() == true -> {
-                        webView?.goBack()
-                    }
-                    else -> finish()
+                    backToWorkList() -> Unit
+                    isHomeListUrl(currentMainUrl ?: webView?.url, firstPageOnly = true) -> showExitDialog()
+                    currentMainUrl == null && webView?.url == null -> showExitDialog()
+                    else -> navigateHome()
                 }
             }
         })
