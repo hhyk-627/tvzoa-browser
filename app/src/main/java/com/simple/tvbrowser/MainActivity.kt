@@ -44,6 +44,7 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -75,7 +76,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnMenuEnt: Button
     private lateinit var btnMenuDoc: Button
     private lateinit var btnMenuAll: Button
-    private lateinit var etSearch: EditText
+    private lateinit var etSearch: RemoteSearchEditText
     private lateinit var btnClearSearch: Button
     private lateinit var btnSearch: Button
 
@@ -89,6 +90,8 @@ class MainActivity : AppCompatActivity() {
     private var isExpandedFullscreen = false
     private var systemBarsHiddenByApp = false
     private var tvSearchOpen = false
+    private var remoteSearchImeSeen = false
+    private var searchContainerFocusMode: Int? = null
     private var tvSearchMenu: Button? = null
     private var selectedMenu: Button? = null
     private var playbackHud: TextView? = null
@@ -99,7 +102,6 @@ class MainActivity : AppCompatActivity() {
     private var remoteGuideCurrent: TextView? = null
     private var remoteGuideTotal: TextView? = null
     private var remoteGuideProgress: ProgressBar? = null
-    private var remoteGuideLongHint: TextView? = null
     private var remoteGuideGeneration = 0
     private val hideRemoteGuide = Runnable {
         remoteGuideGeneration++
@@ -140,7 +142,6 @@ class MainActivity : AppCompatActivity() {
     private var explicitExitRequested = false
     private val appUpdater = lazy { TvzoaUpdater(this, isTvDevice() || (isTabletDevice && tabletSide)) }
     private var updateDialog: AlertDialog? = null
-    private val httpAudit = HttpRequestAudit()
     private var tvClock: LinearLayout? = null
     private var clockTime: TextView? = null
     private var clockDate: TextView? = null
@@ -188,6 +189,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         foregroundActive = false
+        endRemoteSearchInput()
         clockHandler.removeCallbacks(clockTick)
         cancelTvSeek()
         hidePlaybackHud()
@@ -585,11 +587,7 @@ class MainActivity : AppCompatActivity() {
         body.addView(item("검색") {
             tvSearchOpen = true
             updatePhoneChrome()
-            etSearch.requestFocus()
-            etSearch.post {
-                (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
-                    ?.showSoftInput(etSearch, InputMethodManager.SHOW_IMPLICIT)
-            }
+            showRemoteSearchKeyboard()
         })
         for ((original, label) in listOf(
             btnMenuAll to "홈", btnMenuMovie to "영화", btnMenuDrama to "드라마",
@@ -653,6 +651,7 @@ class MainActivity : AppCompatActivity() {
         fun applyLayout() {
             if (generation != tabletLayoutGeneration || isExpandedFullscreen || customView != null || isFinishing || isDestroyed) return
             if (next != desiredTabletSide()) return
+            if (tabletSide && !next) endRemoteSearchInput(hideKeyboard = true)
             tabletSide = next
             webView?.let { registerEarlyStyle(it) }
             tvSearchOpen = false
@@ -765,9 +764,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 tvSearchOpen = true
                 topSearchBar.visibility = View.VISIBLE
-                etSearch.requestFocus()
-                etSearch.post { (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
-                    ?.showSoftInput(etSearch, InputMethodManager.SHOW_IMPLICIT) }
+                showRemoteSearchKeyboard()
             }
         }
         tvSearchMenu = searchMenu
@@ -865,6 +862,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun focusSidebar() {
+        if (etSearch.remoteInputLocked) return
         pendingPosterFocus = false
         posterFocusGeneration++
         (selectedMenu ?: btnMenuAll).requestFocus()
@@ -916,60 +914,62 @@ class MainActivity : AppCompatActivity() {
 
     private fun remoteHelpRows(): LinearLayout {
         val gold = Color.parseColor("#E7B962")
-        val block = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        val line = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             isFocusable = false
             isClickable = false
         }
-        fun row(vararg groups: Pair<String, String>) {
-            val line = LinearLayout(this).apply {
+        val groups = listOf(
+            "◀ ▶" to ("${FullscreenAction.SEEK_FORWARD.seconds}초 이동" +
+                if (supportsFastRemoteSeek()) " · 길게: 빠른 탐색" else ""),
+            "OK" to "재생/일시정지",
+            "▼" to "배속 선택"
+        )
+        groups.forEachIndexed { index, group ->
+            if (index > 0) line.addView(View(this).apply {
+                setBackgroundColor(Color.parseColor("#777777"))
+                isFocusable = false
+            }, LinearLayout.LayoutParams(dp(1), dp(20)).apply {
+                leftMargin = dp(7); rightMargin = dp(7)
+            })
+            // More width for the seek explanation; one row even on compact TV layouts.
+            val cell = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 isFocusable = false
             }
-            groups.forEachIndexed { index, group ->
-                if (index > 0) line.addView(View(this).apply {
-                    setBackgroundColor(Color.parseColor("#666666"))
-                    isFocusable = false
-                }, LinearLayout.LayoutParams(dp(1), dp(28)).apply {
-                    leftMargin = dp(7); rightMargin = dp(7)
-                })
-                val cell = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    isFocusable = false
+            cell.addView(TextView(this).apply {
+                text = group.first
+                setTextColor(gold)
+                textSize = 15f
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                setPadding(dp(5), dp(2), dp(5), dp(2))
+                background = GradientDrawable().apply {
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(1), gold)
+                    cornerRadius = dp(3).toFloat()
                 }
-                cell.addView(TextView(this).apply {
-                    text = group.first
-                    setTextColor(gold)
-                    textSize = 17f
-                    setTypeface(null, Typeface.BOLD)
-                    gravity = Gravity.CENTER
-                    setPadding(dp(6), dp(3), dp(6), dp(3))
-                    background = GradientDrawable().apply {
-                        setColor(Color.parseColor("#29251D"))
-                        setStroke(dp(1), Color.parseColor("#9C814C"))
-                        cornerRadius = dp(4).toFloat()
-                    }
-                    isFocusable = false
-                }, LinearLayout.LayoutParams(-2, -2))
-                cell.addView(TextView(this).apply {
-                    text = group.second
-                    textSize = 17f
-                    setTextColor(Color.WHITE)
-                    setTypeface(null, Typeface.BOLD)
-                    isFocusable = false
-                    setPadding(dp(7), dp(2), 0, dp(2))
-                }, LinearLayout.LayoutParams(0, -2, 1f))
-                line.addView(cell, LinearLayout.LayoutParams(0, -2, 1f))
-            }
-            block.addView(line, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+                isFocusable = false
+            }, LinearLayout.LayoutParams(-2, -2))
+            cell.addView(androidx.appcompat.widget.AppCompatTextView(this).apply {
+                text = group.second
+                textSize = 15f
+                setTextColor(Color.WHITE)
+                setTypeface(null, Typeface.BOLD)
+                maxLines = 1
+                setHorizontallyScrolling(false)
+                ellipsize = android.text.TextUtils.TruncateAt.END
+                androidx.core.widget.TextViewCompat.setAutoSizeTextTypeUniformWithConfiguration(
+                    this, 10, 15, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+                isFocusable = false
+                setPadding(dp(5), 0, 0, 0)
+            }, LinearLayout.LayoutParams(0, dp(25), 1f))
+            val weight = when (index) { 0 -> if (supportsFastRemoteSeek()) 2.2f else 1.2f; 1 -> 1.25f; else -> 1f }
+            line.addView(cell, LinearLayout.LayoutParams(0, -2, weight))
         }
-        // Keys and captions match fullscreenActionForKey(), and seek seconds come from the shared definition.
-        row("◀ ▶" to "${FullscreenAction.SEEK_FORWARD.seconds}초 이동",
-            "OK" to "재생 / 일시정지", "▼" to "배속 설정")
-        row("▲" to "조작 안내", "뒤로" to "일반 화면")
-        return block
+        return line
     }
 
     private fun hideMessageAndGuide() {
@@ -983,7 +983,7 @@ class MainActivity : AppCompatActivity() {
     private fun showRemoteGuide(root: FrameLayout) {
         val hud = remoteGuideHud ?: LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(14), dp(20), dp(14))
+            setPadding(dp(16), dp(9), dp(16), dp(9))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#EB101010"))
                 cornerRadius = dp(10).toFloat()
@@ -992,7 +992,7 @@ class MainActivity : AppCompatActivity() {
             isClickable = false
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             remoteGuideStatus = TextView(this@MainActivity).apply {
-                textSize = 21f
+                textSize = 18f
                 setTypeface(null, Typeface.BOLD)
                 setTextColor(Color.WHITE)
             }
@@ -1002,10 +1002,10 @@ class MainActivity : AppCompatActivity() {
                 val times = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL
                     remoteGuideCurrent = TextView(this@MainActivity).apply {
-                        textSize = 17f; setTextColor(Color.WHITE)
+                        textSize = 15f; setTextColor(Color.WHITE)
                     }
                     remoteGuideTotal = TextView(this@MainActivity).apply {
-                        textSize = 17f; gravity = Gravity.END; setTextColor(Color.WHITE)
+                        textSize = 15f; gravity = Gravity.END; setTextColor(Color.WHITE)
                     }
                     addView(remoteGuideCurrent, LinearLayout.LayoutParams(0, -2, 1f))
                     addView(remoteGuideTotal, LinearLayout.LayoutParams(0, -2, 1f))
@@ -1017,16 +1017,10 @@ class MainActivity : AppCompatActivity() {
                     progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#555555"))
                     isFocusable = false
                 }
-                addView(remoteGuideProgress, LinearLayout.LayoutParams(-1, dp(10)).apply { topMargin = dp(4) })
+                addView(remoteGuideProgress, LinearLayout.LayoutParams(-1, dp(7)).apply { topMargin = dp(2) })
             }
-            addView(remoteGuideTimeline, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
-            addView(remoteHelpRows(), LinearLayout.LayoutParams(-1, -2))
-            remoteGuideLongHint = TextView(this@MainActivity).apply {
-                text = "◀ ▶ 길게 누르기: 빠른 탐색"
-                textSize = 15f
-                setTextColor(Color.parseColor("#DDDDDD"))
-            }
-            addView(remoteGuideLongHint, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(7) })
+            addView(remoteGuideTimeline, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+            addView(remoteHelpRows(), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
             root.addView(this, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
             remoteGuideHud = this
         }
@@ -1035,16 +1029,15 @@ class MainActivity : AppCompatActivity() {
             it.leftMargin = side; it.rightMargin = side; it.bottomMargin = dp(26)
             hud.layoutParams = it
         }
-        remoteGuideStatus?.text = "리모컨 조작 안내"
+        remoteGuideStatus?.text = "재생 상태 확인 중"
         remoteGuideCurrent?.text = "--:--"
         remoteGuideTotal?.text = "--:--"
         remoteGuideProgress?.progress = 0
         remoteGuideTimeline?.visibility = View.VISIBLE
-        remoteGuideLongHint?.visibility = if (supportsFastRemoteSeek()) View.VISIBLE else View.GONE
         hud.removeCallbacks(hideRemoteGuide)
         hud.visibility = View.VISIBLE
         hud.bringToFront()
-        hud.postDelayed(hideRemoteGuide, 4500L)
+        hud.postDelayed(hideRemoteGuide, 4000L)
         val generation = ++remoteGuideGeneration
         // Read a snapshot once, not a timer or playback command. Even when inaccessible, the guide remains readable.
         videoCommand("return [v.currentTime,v.duration,v.paused?'PAUSE':'PLAY',v.playbackRate].join('|');") { reply ->
@@ -1055,7 +1048,7 @@ class MainActivity : AppCompatActivity() {
             val duration = parts.getOrNull(1)?.toDoubleOrNull()
             val state = when (parts.getOrNull(2)) { "PLAY" -> "재생 중"; "PAUSE" -> "일시정지"; else -> null }
             val rate = parts.getOrNull(3)?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }
-            if (state != null) remoteGuideStatus?.text = state + (rate?.let { "  ·  " + it.toString().removeSuffix(".0") + "×" } ?: "")
+            remoteGuideStatus?.text = if (state != null) state + (rate?.let { " · " + it.toString().removeSuffix(".0") + "×" } ?: "") else "상태 확인 불가"
             if (at != null && duration != null && at.isFinite() && duration.isFinite() && duration > 0) {
                 remoteGuideCurrent?.text = playbackTime(at.coerceIn(0.0, duration))
                 remoteGuideTotal?.text = playbackTime(duration)
@@ -1071,7 +1064,7 @@ class MainActivity : AppCompatActivity() {
         root.post {
             if (!isExpandedFullscreen && customView == null) return@post
             if (speedDialogOpen) return@post
-            if (isTvDevice() || resources.configuration.navigation == Configuration.NAVIGATION_DPAD) showPlaybackHud(guideOnly = true)
+            if (supportsFastRemoteSeek() || resources.configuration.navigation == Configuration.NAVIGATION_DPAD) showPlaybackHud(guideOnly = true)
             else showPlaybackHud("전체화면 · 뒤로가기: 일반화면")
         }
     }
@@ -1140,7 +1133,7 @@ class MainActivity : AppCompatActivity() {
         val hud = seekHud ?: LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setPadding(dp(18), dp(12), dp(18), dp(12))
+            setPadding(dp(16), dp(9), dp(16), dp(9))
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#EB101010"))
                 cornerRadius = dp(10).toFloat()
@@ -1150,7 +1143,7 @@ class MainActivity : AppCompatActivity() {
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             seekHudTime = TextView(this@MainActivity).apply {
                 gravity = Gravity.CENTER
-                textSize = 20f
+                textSize = 18f
                 setTextColor(Color.WHITE)
             }
             addView(seekHudTime, LinearLayout.LayoutParams(-1, -2))
@@ -1160,7 +1153,7 @@ class MainActivity : AppCompatActivity() {
                 progressBackgroundTintList = ColorStateList.valueOf(Color.parseColor("#555555"))
                 isFocusable = false
             }
-            addView(seekHudBar, LinearLayout.LayoutParams(-1, dp(12)).apply { topMargin = dp(6); bottomMargin = dp(6) })
+            addView(seekHudBar, LinearLayout.LayoutParams(-1, dp(7)).apply { topMargin = dp(4); bottomMargin = dp(4) })
             addView(remoteHelpRows(), LinearLayout.LayoutParams(-1, -2))
             root.addView(this, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 leftMargin = dp(36); rightMargin = dp(36); bottomMargin = dp(24)
@@ -1348,6 +1341,7 @@ class MainActivity : AppCompatActivity() {
         // 주소 감지는 앱 시작 및 앱의 목록 메뉴 이동에 한정한다.
         addressCheckPending = true
         if (isTvDevice() || (isTabletDevice && tabletSide)) {
+            endRemoteSearchInput(hideKeyboard = true)
             tvSearchOpen = false
             topSearchBar.visibility = View.GONE
         }
@@ -1453,7 +1447,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun focusCategoryPoster(generation: Int, attempt: Int = 0, onFinished: (() -> Unit)? = null) {
         val wv = webView ?: run { onFinished?.invoke(); return }
-        if (!pendingPosterFocus || generation != posterFocusGeneration || currentMainPageIsPlayer) {
+        if (etSearch.remoteInputLocked || !pendingPosterFocus || generation != posterFocusGeneration || currentMainPageIsPlayer) {
             onFinished?.invoke()
             return
         }
@@ -1590,7 +1584,75 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Only the remote search session owns focus. The IME receives D-pad events first;
+    // the app handles only its unconsumed fallback events. No polling or keyboard replacement.
+    private fun remoteSearchMode(): Boolean = isTvDevice() || (isTabletDevice && tabletSide)
+
+    private fun beginRemoteSearchInput() {
+        if (!remoteSearchMode() || topSearchBar.visibility != View.VISIBLE) return
+        if (!etSearch.remoteInputLocked) {
+            pendingPosterFocus = false
+            posterFocusGeneration++
+            remoteSearchImeSeen = ViewCompat.getRootWindowInsets(etSearch)
+                ?.isVisible(WindowInsetsCompat.Type.ime()) == true
+            etSearch.remoteInputLocked = true
+            searchContainerFocusMode = webViewContainer.descendantFocusability
+            webViewContainer.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        }
+        etSearch.requestFocus()
+    }
+
+    private fun endRemoteSearchInput(hideKeyboard: Boolean = false) {
+        if (!::etSearch.isInitialized || !etSearch.remoteInputLocked) return
+        etSearch.remoteInputLocked = false
+        remoteSearchImeSeen = false
+        searchContainerFocusMode?.let { webViewContainer.descendantFocusability = it }
+        searchContainerFocusMode = null
+        if (hideKeyboard) {
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager)
+                ?.hideSoftInputFromWindow(etSearch.windowToken, 0)
+        }
+    }
+
+    private fun showRemoteSearchKeyboard() {
+        beginRemoteSearchInput()
+        etSearch.post {
+            if (!etSearch.remoteInputLocked || !etSearch.hasFocus()) return@post
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            val sent = imm?.showSoftInput(etSearch, InputMethodManager.SHOW_IMPLICIT) == true
+            if (!sent && !remoteSearchImeSeen &&
+                ViewCompat.getRootWindowInsets(etSearch)?.isVisible(WindowInsetsCompat.Type.ime()) != true) {
+                endRemoteSearchInput()
+            }
+        }
+    }
+
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (::etSearch.isInitialized && etSearch.remoteInputLocked && event.actionMasked == MotionEvent.ACTION_DOWN) {
+            val bounds = android.graphics.Rect()
+            if (!etSearch.getGlobalVisibleRect(bounds) || !bounds.contains(event.rawX.toInt(), event.rawY.toInt())) {
+                endRemoteSearchInput(hideKeyboard = true)
+            }
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
     private fun setupTopSearch() {
+        // Insets release the session on IME dismissal; pre-IME Back also covers older TV keyboards.
+        etSearch.onRemoteBack = { endRemoteSearchInput(hideKeyboard = true) }
+        if (isTvDevice() || isTabletDevice) {
+            ViewCompat.setOnApplyWindowInsetsListener(mainContainer) { view, insets ->
+                if (etSearch.remoteInputLocked) {
+                    val visible = insets.isVisible(WindowInsetsCompat.Type.ime())
+                    if (visible) remoteSearchImeSeen = true
+                    else if (remoteSearchImeSeen) endRemoteSearchInput()
+                }
+                ViewCompat.onApplyWindowInsets(view, insets)
+            }
+            etSearch.setOnClickListener {
+                if (remoteSearchMode() && topSearchBar.visibility == View.VISIBLE) showRemoteSearchKeyboard()
+            }
+        }
         btnClearSearch.setOnClickListener {
             etSearch.setText("")
         }
@@ -1609,8 +1671,11 @@ class MainActivity : AppCompatActivity() {
             if (event.action == KeyEvent.ACTION_DOWN &&
                 (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
             ) {
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.showSoftInput(etSearch, InputMethodManager.SHOW_IMPLICIT)
+                if (remoteSearchMode()) showRemoteSearchKeyboard()
+                else {
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.showSoftInput(etSearch, InputMethodManager.SHOW_IMPLICIT)
+                }
                 true
             } else {
                 false
@@ -2054,6 +2119,7 @@ class MainActivity : AppCompatActivity() {
                 when {
                     customView != null -> exitNativeCustomView()
                     isExpandedFullscreen -> exitExpandedFullscreen()
+                    etSearch.remoteInputLocked -> endRemoteSearchInput(hideKeyboard = true)
                     (isTvDevice() || (isTabletDevice && tabletSide)) && tvSearchOpen && topSearchBar.visibility == View.VISIBLE -> {
                         tvSearchOpen = false
                         topSearchBar.visibility = View.GONE
@@ -2076,6 +2142,13 @@ class MainActivity : AppCompatActivity() {
         val onPlayer = fullscreen || playerControlBar.visibility == View.VISIBLE
 
         if (speedDialogOpen) return super.dispatchKeyEvent(event)
+        if (!onPlayer && remoteSearchMode() && etSearch.remoteInputLocked &&
+            key in listOf(KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
+                KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT)) {
+            // The IME did not consume this direction: never move app focus to posters or the rail.
+            if (down && !etSearch.hasFocus()) etSearch.requestFocus()
+            return true
+        }
         val action = if (fullscreen) fullscreenActionForKey(key) else null
         if (action == FullscreenAction.EXIT) {
             if (event.action == KeyEvent.ACTION_UP) {
@@ -2119,6 +2192,12 @@ class MainActivity : AppCompatActivity() {
             }
             return true
         }
+        if (remoteSearchMode() && down &&
+            currentFocus in listOf<View?>(etSearch, btnClearSearch, btnSearch) && key == KeyEvent.KEYCODE_DPAD_DOWN) {
+            webView?.requestFocus()
+            focusFirstVisibleItemInWebView(preferFilter = true)
+            return true
+        }
         if (isTvDevice() && down) {
             val focused = currentFocus
             if ((focused === btnVideoFullscreen || focused === btnVideoPlayPause) &&
@@ -2136,9 +2215,9 @@ class MainActivity : AppCompatActivity() {
                 focusFirstVisibleItemInWebView()
                 return true
             }
-            if (focused in listOf<View?>(etSearch, btnClearSearch, btnSearch, btnVideoPlayPause, btnVideoFullscreen) && key == KeyEvent.KEYCODE_DPAD_DOWN) {
+            if (focused in listOf<View?>(btnVideoPlayPause, btnVideoFullscreen) && key == KeyEvent.KEYCODE_DPAD_DOWN) {
                 webView?.requestFocus()
-                focusFirstVisibleItemInWebView(preferFilter = focused in listOf(etSearch, btnClearSearch, btnSearch))
+                focusFirstVisibleItemInWebView()
                 return true
             }
             if (focused == etSearch && key == KeyEvent.KEYCODE_DPAD_LEFT &&
@@ -2213,6 +2292,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        endRemoteSearchInput()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.hideSoftInputFromWindow(etSearch.windowToken, 0)
 
@@ -2642,45 +2722,10 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    private fun showHttpAuditDialog() {
-        val snapshot = httpAudit.snapshot()
-        val message = buildString {
-            append(if (snapshot.active) "측정 중" else if (snapshot.started) "측정 종료" else "측정 전")
-            append("\n\nHTTPS 요청 감지: ${snapshot.httpsObserved}")
-            append("\nHTTP 요청 감지: ${snapshot.httpObserved}")
-            append("\n  HTTPS 전용 정책으로 차단: ${snapshot.httpFiltered}")
-            append("\n  WebView에 전달: ${snapshot.httpPassed}")
-            append("\nHTTP 메인 페이지 이동 감지: ${snapshot.httpMainNavigations}")
-            append("\nHTTP 메인 페이지 리다이렉트 감지: ${snapshot.httpMainRedirects}")
-            if (snapshot.hosts.isNotEmpty()) {
-                append("\n\n전달된 HTTP 호스트 (최대 8개):")
-                snapshot.hosts.forEach { append("\n").append(it) }
-            }
-            append("\n\n측정 시작 후 메뉴 이동과 영상 재생을 테스트하고, 다시 이 화면에서 측정 종료를 누르세요.")
-            append("\n요청 감지 수이며 실제 전송 성공 및 전체 네트워크 트래픽을 뜻하지 않습니다. 호스트 외 URL/개인정보는 저장하거나 전송하지 않습니다. 앱을 종료하면 초기화됩니다.")
-        }
-        val builder = AlertDialog.Builder(this)
-            .setTitle("HTTP 연결 점검")
-            .setMessage(message)
-            .setNegativeButton("닫기", null)
-        if (snapshot.active) {
-            builder.setPositiveButton("측정 종료") { _, _ ->
-                httpAudit.stop()
-                showHttpAuditDialog()
-            }
-        } else {
-            builder.setPositiveButton("새 측정 시작") { _, _ ->
-                httpAudit.start()
-                Toast.makeText(this, "측정 시작: 포스터 목록과 영상을 테스트하세요.", Toast.LENGTH_LONG).show()
-            }
-        }
-        builder.show()
-    }
-
     private fun showTvSettings() {
         val version = try { packageManager.getPackageInfo(packageName, 0).versionName ?: "" } catch (_: Exception) { "" }
         val dialog = AlertDialog.Builder(this).setTitle("설정")
-            .setItems(arrayOf("앱 업데이트 · " + version, "날짜 및 시간", "사이트 주소 변경", "캐시 지우기", "앱 정보 · " + version, "HTTP 연결 점검")) { _, index ->
+            .setItems(arrayOf("앱 업데이트 · " + version, "날짜 및 시간", "사이트 주소 변경", "캐시 지우기", "앱 정보 · " + version)) { _, index ->
                 when (index) {
                     0 -> showAppUpdateDialog()
                     1 -> showClockSettings()
@@ -2695,7 +2740,6 @@ class MainActivity : AppCompatActivity() {
                     4 -> AlertDialog.Builder(this).setTitle("TVZOA")
                         .setMessage("버전 " + version + "\n현재 사이트: " + getSavedUrl())
                         .setPositiveButton("확인", null).show()
-                    5 -> showHttpAuditDialog()
                 }
             }.setNegativeButton("닫기", null).show()
         styleSettingsList(dialog)
@@ -2800,7 +2844,7 @@ class MainActivity : AppCompatActivity() {
                 if (current <= total) updatePaginationState(current, total)
             }
             "onWebViewLeftReached" -> {
-                if (isTvDevice() && topMenuBar.visibility == View.VISIBLE) focusSidebar()
+                if (isTvDevice() && topMenuBar.visibility == View.VISIBLE && !etSearch.remoteInputLocked) focusSidebar()
             }
             "onEpisodeSelected" -> {
                 if (isTvDevice() && !isExpandedFullscreen && customView == null &&
@@ -2901,12 +2945,10 @@ class MainActivity : AppCompatActivity() {
                 val uri = request?.url ?: return super.shouldInterceptRequest(view, request)
                 // OS 네트워크 정책 및 혼합 콘텐츠 차단에 더해 HTTP 요청을 직접 거부한다.
                 if (uri.scheme.equals("http", ignoreCase = true)) {
-                    if (httpAudit.isActive) httpAudit.recordResource(uri.scheme, uri.host, true)
                     return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden",
                         mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(ByteArray(0)))
                 }
                 val filtered = isBlockedAdRequest(uri)
-                if (httpAudit.isActive) httpAudit.recordResource(uri.scheme, uri.host, filtered)
                 if (filtered) {
                     return WebResourceResponse(
                         "text/plain",
@@ -2927,7 +2969,6 @@ class MainActivity : AppCompatActivity() {
 
                 val targetUri = request.url
                 if (targetUri.scheme.equals("http", ignoreCase = true)) {
-                    if (httpAudit.isActive && request.isRedirect) httpAudit.recordMainRedirect()
                     Toast.makeText(this@MainActivity, "보안을 위해 HTTP 연결이 차단되었습니다.", Toast.LENGTH_SHORT).show()
                     return true
                 }
@@ -2968,9 +3009,6 @@ class MainActivity : AppCompatActivity() {
                 super.onPageStarted(view, url, favicon)
                 // Invalidate any message from the previous document before accepting the next.
                 bridgePageToken = null
-                if (httpAudit.isActive && url != null && Uri.parse(url).scheme.equals("http", ignoreCase = true)) {
-                    httpAudit.recordMainNavigation()
-                }
                 // 콜백을 거치지 않은 예외적인 외부 메인 프레임 이동도 차단한다.
                 if (url != null && !isCurrentSite(Uri.parse(url))) {
                     addressCheckPending = false
@@ -3009,7 +3047,10 @@ class MainActivity : AppCompatActivity() {
                     if (menu != null) highlightMenu(menu)
                 }
                 if (pendingHistoryPage != null && url != pendingHistoryPage) { pendingHistoryPage = null; pendingHistoryEpisode = null }
-                if (isPlayUrl) { pendingPosterFocus = false; posterFocusGeneration++ }
+                if (isPlayUrl) {
+                    endRemoteSearchInput(hideKeyboard = true)
+                    pendingPosterFocus = false; posterFocusGeneration++
+                }
                 updateScreenAwake()
                 updatePlayerBarVisibility(isPlayUrl)
                 if (isTabletDevice) syncTabletLayout()
