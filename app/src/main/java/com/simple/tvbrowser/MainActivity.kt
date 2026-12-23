@@ -85,6 +85,9 @@ class MainActivity : AppCompatActivity() {
     private val verifiedSiteMigrations = mapOf("tvzoa04.live" to "tvzota.top")
     private var addressCheckPending = false
     private var addressChangePromptOpen = false
+    // A candidate becomes persistent only after a successful HTTPS document commit.
+    private var pendingSiteUrl: String? = null
+    private var connectionRecoveryView: View? = null
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var isExpandedFullscreen = false
@@ -725,6 +728,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun navigateHome() {
         highlightMenu(btnMenuAll)
+        if (connectionRecoveryView != null) {
+            loadSitePage(getSavedUrl())
+            return
+        }
         if (isHomeListUrl(webView?.url, firstPageOnly = true)) {
             if (isTvDevice()) {
                 tvSearchOpen = false
@@ -1263,18 +1270,96 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showErrorOnScreen(message: String) {
-        val tv = TextView(this).apply {
-            text = message
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            gravity = Gravity.CENTER
-            setPadding(48, 48, 48, 48)
-        }
-        webViewContainer.removeAllViews()
-        webViewContainer.addView(tv)
+        showConnectionRecovery("브라우저를 시작하지 못했습니다. 다시 연결해 주세요.")
     }
 
-    private fun getSavedUrl(): String {
+    private fun clearConnectionRecovery() {
+        connectionRecoveryView?.let { webViewContainer.removeView(it) }
+        connectionRecoveryView = null
+        webView?.visibility = View.VISIBLE
+    }
+
+    // Native controls: no DOM, JavaScript, or successfully loaded website required.
+    private fun showConnectionRecovery(message: String) {
+        if (isFinishing || isDestroyed || connectionRecoveryView != null) return
+        addressCheckPending = false
+        bridgePageToken = null
+        pendingPosterFocus = false
+        posterFocusGeneration++
+        endListGate(pageGeneration)
+        pageGeneration++
+        cleanInFlightGeneration = -1L
+        listReadyGeneration = -1L
+        endRemoteSearchInput(hideKeyboard = true)
+        tvSearchOpen = false
+        currentMainPageIsPlayer = false
+        if (customView != null) exitNativeCustomView(false)
+        else if (isExpandedFullscreen) exitExpandedFullscreen(false)
+        updatePlayerBarVisibility(false)
+        updateScreenAwake()
+        if (::topProgressBar.isInitialized) topProgressBar.visibility = View.GONE
+        webView?.visibility = View.INVISIBLE
+
+        val scroll = android.widget.ScrollView(this).apply {
+            isFillViewport = true
+            setBackgroundColor(Color.parseColor("#121212"))
+            isFocusable = false
+        }
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(24), dp(20), dp(24), dp(20))
+        }
+        panel.addView(TextView(this).apply {
+            text = "사이트에 연결할 수 없습니다"
+            textSize = 20f
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+        }, LinearLayout.LayoutParams(-1, -2))
+        panel.addView(TextView(this).apply {
+            text = message + "\n\n현재 주소: " + getSavedUrl()
+            textSize = 15f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#CCCCCC"))
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12); bottomMargin = dp(12) })
+        fun addAction(label: String, action: () -> Unit): Button {
+            val button = Button(this).apply {
+                id = View.generateViewId()
+                text = label
+                textSize = 16f
+                isFocusable = true
+                isFocusableInTouchMode = true
+                setTextColor(Color.WHITE)
+                background = createFocusDrawable(Color.parseColor("#29333B"), Color.parseColor("#404952"))
+                setOnClickListener { action() }
+            }
+            panel.addView(button, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(8) })
+            return button
+        }
+        val retry = addAction("다시 연결") {
+            if (webView == null || webView?.parent !== webViewContainer) recreate()
+            else loadSitePage(getSavedUrl())
+        }
+        val change = addAction("사이트 주소 변경") { showUrlDialog() }
+        val settings = addAction("설정 / 앱 업데이트") { showTvSettings() }
+        val buttons = listOf(retry, change, settings)
+        for ((i, button) in buttons.withIndex()) {
+            button.nextFocusUpId = buttons[(i - 1).coerceAtLeast(0)].id
+            button.nextFocusDownId = buttons[(i + 1).coerceAtMost(buttons.lastIndex)].id
+            button.nextFocusLeftId = button.id
+            button.nextFocusRightId = button.id
+        }
+        scroll.addView(panel, FrameLayout.LayoutParams(-1, -1))
+        connectionRecoveryView = scroll
+        webViewContainer.addView(scroll, FrameLayout.LayoutParams(-1, -1))
+        webView?.stopLoading()
+        if (remoteSearchMode()) retry.requestFocus()
+    }
+
+    private fun getSavedUrl(): String = pendingSiteUrl ?: storedSiteUrl()
+
+    private fun storedSiteUrl(): String {
         val prefs = getSharedPreferences("tv_browser_prefs", Context.MODE_PRIVATE)
         return prefs.getString("home_url", defaultUrl) ?: defaultUrl
     }
@@ -1343,7 +1428,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
         // 주소 감지는 앱 시작 및 앱의 목록 메뉴 이동에 한정한다.
-        addressCheckPending = true
+        clearConnectionRecovery()
+        addressCheckPending = pendingSiteUrl == null
         if (isTvDevice() || (isTabletDevice && tabletSide)) {
             endRemoteSearchInput(hideKeyboard = true)
             tvSearchOpen = false
@@ -1355,13 +1441,45 @@ class MainActivity : AppCompatActivity() {
     private fun migrationOrigin(uri: Uri): String? {
         val host = uri.host?.lowercase() ?: return null
         val path = uri.path.orEmpty()
-        // 외부 광고 링크, 플레이어, 비 HTTPS 주소 등은 주소 변경 후보에서 제외.
-        if (uri.scheme != "https" || uri.userInfo != null ||
-            (uri.port != -1 && uri.port != 443) ||
-            !host.matches(Regex("[a-z0-9][a-z0-9.-]*\\.[a-z]{2,}")) ||
+        val scheme = uri.scheme?.lowercase() ?: return null
+        // Treat HTTP Location as address data only. Never request its cleartext URL.
+        if (scheme !in listOf("http", "https") || uri.userInfo != null ||
+            (uri.port != -1 && uri.port != (if (scheme == "http") 80 else 443)) ||
+            !host.matches(Regex("[a-z0-9.-]+\\.[a-z]{2,}")) ||
             host.contains("..") || isBlockedAdRequest(uri) ||
-            (path.isNotEmpty() && path != "/" && path != "/detail.php")) return null
+            (path.isNotEmpty() && path != "/" && path != "/detail.php" && path != "/index.php")) return null
         return Uri.Builder().scheme("https").authority(host).path("/").build().toString()
+    }
+
+    private fun trySiteAddress(newUrl: String) {
+        val secure = normalizeHttpsUrl(newUrl) ?: return
+        pendingSiteUrl = secure
+        bridgePageToken = null
+        // Bind both native message transports and document-start styling to the candidate.
+        webView?.let {
+            registerSecureBridgeListener(it)
+            registerEarlyStyle(it)
+        }
+        if (webView == null || webView?.parent !== webViewContainer) {
+            // No usable WebView exists. Keep an explicitly entered secure address for restart.
+            pendingSiteUrl = null
+            saveUrl(secure)
+            recreate()
+            return
+        }
+        loadSitePage(secure)
+    }
+
+    private fun commitSiteAddress() {
+        val candidate = pendingSiteUrl ?: return
+        val prefs = getSharedPreferences("tv_browser_prefs", Context.MODE_PRIVATE)
+        val previous = Uri.parse(storedSiteUrl())
+        val next = Uri.parse(candidate)
+        val editor = prefs.edit().putString("home_url", candidate)
+        if (secureBridgeOrigin(previous) != secureBridgeOrigin(next)) editor.remove("search_form_info")
+        editor.apply()
+        pendingSiteUrl = null
+        Toast.makeText(this, "HTTPS 사이트 주소가 저장되었습니다.", Toast.LENGTH_SHORT).show()
     }
 
     private fun requestAddressChange(newOrigin: String) {
@@ -1370,10 +1488,9 @@ class MainActivity : AppCompatActivity() {
         addressChangePromptOpen = true
         AlertDialog.Builder(this)
             .setTitle("사이트 주소 변경 감지")
-            .setMessage("서버가 다른 사이트 주소로 이동을 요청했습니다.\n\n$newOrigin\n\n새 주소를 신뢰할 수 있을 때만 변경하세요.")
-            .setPositiveButton("변경 및 이동") { _, _ ->
-                saveUrl(newOrigin)
-                loadSitePage(getSavedUrl())
+            .setMessage("서버가 다른 사이트 주소로 이동을 요청했습니다.\n\n$newOrigin\n\n신뢰하는 주소라면 HTTPS로 연결하고, 연결이 성공한 뒤 저장합니다.")
+            .setPositiveButton("HTTPS로 연결") { _, _ ->
+                trySiteAddress(newOrigin)
             }
             .setNegativeButton("취소", null)
             .setOnDismissListener { addressChangePromptOpen = false }
@@ -1432,6 +1549,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun navigateCategory(url: String) {
+        if (connectionRecoveryView != null) {
+            loadSitePage(url)
+            return
+        }
         if (!isTvDevice()) {
             if (webView?.url == url) {
                 if (isTabletDevice && tabletSide) { tvSearchOpen = false; updatePhoneChrome() }
@@ -1515,7 +1636,7 @@ class MainActivity : AppCompatActivity() {
     private fun cleanVisiblePage(view: WebView?, url: String?) {
         val wv = view ?: return
         val generation = pageGeneration
-        if (url != currentMainUrl || listReadyGeneration == generation || cleanInFlightGeneration == generation) return
+        if (connectionRecoveryView != null || url != currentMainUrl || listReadyGeneration == generation || cleanInFlightGeneration == generation) return
         val listPage = !currentMainPageIsPlayer
         val mobileList = listPage && !isTvDevice()
         // onPageStarted에서만 가린다. 타임아웃 등으로 이미 표시한 목록을 다시 가리지 않는다.
@@ -1593,7 +1714,7 @@ class MainActivity : AppCompatActivity() {
     private fun remoteSearchMode(): Boolean = isTvDevice() || (isTabletDevice && tabletSide)
 
     private fun beginRemoteSearchInput() {
-        if (!remoteSearchMode() || topSearchBar.visibility != View.VISIBLE) return
+        if (connectionRecoveryView != null || !remoteSearchMode() || topSearchBar.visibility != View.VISIBLE) return
         if (!etSearch.remoteInputLocked) {
             pendingPosterFocus = false
             posterFocusGeneration++
@@ -2125,6 +2246,7 @@ class MainActivity : AppCompatActivity() {
                     customView != null -> exitNativeCustomView()
                     isExpandedFullscreen -> exitExpandedFullscreen()
                     etSearch.remoteInputLocked -> endRemoteSearchInput(hideKeyboard = true)
+                    connectionRecoveryView != null -> showExitDialog()
                     (isTvDevice() || (isTabletDevice && tabletSide)) && tvSearchOpen && topSearchBar.visibility == View.VISIBLE -> {
                         tvSearchOpen = false
                         topSearchBar.visibility = View.GONE
@@ -2145,7 +2267,7 @@ class MainActivity : AppCompatActivity() {
         val fullscreen = customView != null || isExpandedFullscreen
         val onPlayer = fullscreen || playerControlBar.visibility == View.VISIBLE
 
-        if (speedDialogOpen) return super.dispatchKeyEvent(event)
+        if (speedDialogOpen || connectionRecoveryView != null) return super.dispatchKeyEvent(event)
         if (!onPlayer && remoteSearchMode() && etSearch.remoteInputLocked &&
             key in listOf(KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN,
                 KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT)) {
@@ -2241,6 +2363,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun focusFirstVisibleItemInWebView(fromTop: Boolean = false, preferFilter: Boolean = false, onResult: ((Boolean) -> Unit)? = null) {
+        if (connectionRecoveryView != null) { onResult?.invoke(false); return }
         val js = """
             (function() {
                 function visible(el) {
@@ -2290,6 +2413,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun triggerSiteSearch() {
+        if (connectionRecoveryView != null) {
+            Toast.makeText(this, "먼저 사이트를 다시 연결해 주세요.", Toast.LENGTH_SHORT).show()
+            return
+        }
         val query = etSearch.text.toString().trim()
         if (query.isEmpty()) {
             Toast.makeText(this, "검색어를 입력하세요.", Toast.LENGTH_SHORT).show()
@@ -2409,13 +2536,14 @@ class MainActivity : AppCompatActivity() {
 
         AlertDialog.Builder(this)
             .setTitle("사이트 주소 변경")
-            .setMessage("새 HTTPS 주소를 입력하세요. 보안을 위해 HTTP 연결은 허용되지 않습니다.")
+            .setMessage("새 사이트 주소를 입력하세요. HTTP 주소도 HTTPS로 전환하여 연결하며, 실제 HTTP 통신은 차단됩니다.")
             .setView(input)
             .setPositiveButton("저장 및 이동") { _, _ ->
                 val newUrl = input.text.toString().trim()
                 if (newUrl.isNotEmpty()) {
-                    if (saveUrl(newUrl)) loadSitePage(getSavedUrl())
-                    else Toast.makeText(this, "올바른 HTTPS 사이트 주소를 입력하세요.", Toast.LENGTH_LONG).show()
+                    val secure = normalizeHttpsUrl(newUrl, upgradeLegacy = true)
+                    if (secure != null) trySiteAddress(secure)
+                    else Toast.makeText(this, "올바른 사이트 주소를 입력하세요.", Toast.LENGTH_LONG).show()
                 }
             }
             .setNegativeButton("취소", null)
@@ -2972,29 +3100,39 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val targetUri = request.url
-                if (targetUri.scheme.equals("http", ignoreCase = true)) {
-                    Toast.makeText(this@MainActivity, "보안을 위해 HTTP 연결이 차단되었습니다.", Toast.LENGTH_SHORT).show()
-                    return true
-                }
-                if (isCurrentSite(targetUri)) return false
+                if (connectionRecoveryView != null) return true
+                val cleartext = targetUri.scheme.equals("http", ignoreCase = true)
+                if (!cleartext && isCurrentSite(targetUri)) return false
 
-                // 서버에서 직접 보낸 HTTP 리다이렉트만 주소 변경 후보로 처리.
-                // 일반 외부 웹 링크와 영상/광고 이동의 기존 차단은 유지한다.
+                // HTTP redirect metadata is safe to inspect; the HTTP destination itself
+                // is never loaded. Only a server redirect during app-initiated navigation
+                // can initiate migration. Unverified domains always require consent.
                 if (addressCheckPending && request.isRedirect && !request.hasGesture()) {
                     val newOrigin = migrationOrigin(targetUri)
-                    if (newOrigin != null) {
+                    if (newOrigin != null && secureBridgeOrigin(Uri.parse(newOrigin)) != secureBridgeOrigin(Uri.parse(getSavedUrl()))) {
                         val oldHost = Uri.parse(getSavedUrl()).host?.lowercase()
-                        val newHost = targetUri.host?.lowercase()
-                        if (oldHost != null && newHost != null &&
-                            verifiedSiteMigrations[oldHost] == newHost) {
-                            saveUrl(newOrigin)
-                            addressCheckPending = false
-                            Toast.makeText(this@MainActivity, "사이트 주소가 자동 변경되었습니다.", Toast.LENGTH_SHORT).show()
-                            return false
+                        val newHost = Uri.parse(newOrigin).host?.lowercase()
+                        val known = oldHost != null && newHost != null && verifiedSiteMigrations[oldHost] == newHost
+                        showConnectionRecovery("사이트 주소가 변경된 것으로 보입니다. HTTPS 연결만 허용됩니다.")
+                        view?.post {
+                            if (connectionRecoveryView != null && !isFinishing && !isDestroyed) {
+                                if (known) trySiteAddress(newOrigin)
+                                else requestAddressChange(newOrigin)
+                            }
                         }
-                        requestAddressChange(newOrigin)
                         return true
                     }
+                }
+                if (cleartext || addressCheckPending || pendingSiteUrl != null) {
+                    if (addressCheckPending || pendingSiteUrl != null ||
+                        (!request.hasGesture() && !currentMainPageIsPlayer && listReadyGeneration != pageGeneration)) {
+                        showConnectionRecovery(if (cleartext)
+                            "보안을 위해 HTTP 이동을 차단했습니다. HTTPS 주소로 다시 연결하거나 주소를 변경해 주세요."
+                            else "허용되지 않은 사이트 이동입니다. 주소를 확인해 주세요.")
+                    } else if (cleartext) {
+                        Toast.makeText(this@MainActivity, "보안을 위해 HTTP 연결이 차단되었습니다.", Toast.LENGTH_SHORT).show()
+                    }
+                    return true
                 }
 
                 Toast.makeText(this@MainActivity, "외부 광고 이동 차단됨", Toast.LENGTH_SHORT).show()
@@ -3011,14 +3149,16 @@ class MainActivity : AppCompatActivity() {
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                if (connectionRecoveryView != null) { view?.stopLoading(); return }
                 // Invalidate any message from the previous document before accepting the next.
                 bridgePageToken = null
                 // 콜백을 거치지 않은 예외적인 외부 메인 프레임 이동도 차단한다.
                 if (url != null && !isCurrentSite(Uri.parse(url))) {
-                    addressCheckPending = false
-                    view?.stopLoading()
-                    topProgressBar.visibility = View.GONE
-                    endListGate(pageGeneration)
+                    val candidate = if (addressCheckPending) migrationOrigin(Uri.parse(url)) else null
+                    showConnectionRecovery("보안을 위해 허용되지 않은 사이트 연결을 차단했습니다.")
+                    // A callback without redirect provenance cannot auto-authorize even a known candidate.
+                    if (candidate != null && secureBridgeOrigin(Uri.parse(candidate)) != secureBridgeOrigin(Uri.parse(getSavedUrl())))
+                        requestAddressChange(candidate)
                     return
                 }
                 if (url != null && view === webView) {
@@ -3068,20 +3208,42 @@ class MainActivity : AppCompatActivity() {
             // Never proceed past a TLS certificate validation error.
             override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
                 handler?.cancel()
+                val failed = error?.url
+                if (failed != null && (failed == currentMainUrl || failed == getSavedUrl()))
+                    showConnectionRecovery("HTTPS 인증서를 확인할 수 없습니다. 주소를 확인해 주세요.")
             }
 
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: android.webkit.WebResourceError?) {
                 super.onReceivedError(view, request, error)
-                if (request?.isForMainFrame == true && request.url.toString() == currentMainUrl) endListGate(pageGeneration)
+                if (request?.isForMainFrame == true &&
+                    (request.url.toString() == currentMainUrl || addressCheckPending || pendingSiteUrl != null)) {
+                    val candidate = if (addressCheckPending && request.url.scheme.equals("http", ignoreCase = true))
+                        migrationOrigin(request.url) else null
+                    showConnectionRecovery("사이트 연결에 실패했습니다. 네트워크와 주소를 확인해 주세요.")
+                    if (candidate != null && secureBridgeOrigin(Uri.parse(candidate)) != secureBridgeOrigin(Uri.parse(getSavedUrl())))
+                        requestAddressChange(candidate)
+                }
+            }
+
+            override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                if (request?.isForMainFrame == true && (request.url.toString() == currentMainUrl ||
+                    ((addressCheckPending || pendingSiteUrl != null) && isCurrentSite(request.url)))) {
+                    showConnectionRecovery("서버가 요청을 처리하지 못했습니다. (HTTP 상태 " + (errorResponse?.statusCode ?: 0) + ")")
+                }
             }
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
+                if (connectionRecoveryView != null) return
+                if (view === webView && url != null && url == currentMainUrl && isCurrentSite(Uri.parse(url)))
+                    commitSiteAddress()
                 cleanVisiblePage(view, url)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                if (connectionRecoveryView != null) return
                 if (url != null && isCurrentSite(Uri.parse(url))) addressCheckPending = false
                 if (url != currentMainUrl) return
                 topProgressBar.visibility = View.GONE
@@ -3109,6 +3271,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                if (connectionRecoveryView != null) { topProgressBar.visibility = View.GONE; return }
                 if (newProgress in 1..99) {
                     topProgressBar.visibility = View.VISIBLE
                     topProgressBar.progress = newProgress
@@ -3118,7 +3281,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                if (customView != null) {
+                if (connectionRecoveryView != null || customView != null) {
                     callback?.onCustomViewHidden()
                     return
                 }
