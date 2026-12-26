@@ -3556,6 +3556,18 @@ class MainActivity : AppCompatActivity() {
                             will-change:auto !important;
                         }
                         html.tvzoa-tv video:focus { outline:none !important; box-shadow:none !important; }
+                        /* play.php: 한 줄 슬라이더 광고는 영상/회차와 분리된 직접 자식이다.
+                           구형 WebView에서도 동작하도록 :has() 규칙과 분리한다. */
+                        .mac-player-container > .notice-slider,
+                        .mac-player-container > #notice-slider {
+                            display:none !important;
+                            height:0 !important;
+                            min-height:0 !important;
+                            margin:0 !important;
+                            padding:0 !important;
+                            overflow:hidden !important;
+                        }
+
                         /* 비콘텐츠 배너·공지·상하단 앱 메뉴만 숨기고, 페이지네이션(<nav>/paging)은 보존 */
                         a:not([href*="play.php"]):not([href*="detail.php"]) img,
                         div:has(> a:not([href*="play.php"]):not([href*="detail.php"]) > img),
